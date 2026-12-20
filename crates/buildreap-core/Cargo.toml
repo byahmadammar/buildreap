@@ -1,0 +1,24 @@
+[package]
+name = "buildreap-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Cross-platform developer artifact, build cache, and AI model scanner with NTFS hardlink deduplication and active-project shielding."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+walkdir.workspace = true
+ignore.workspace = true
+chrono.workspace = true
+humantime.workspace = true
+sha2.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

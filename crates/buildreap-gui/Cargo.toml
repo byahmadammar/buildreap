@@ -1,0 +1,19 @@
+[package]
+name = "buildreap-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Native GPU desktop GUI for BuildReap built on eframe/egui with English and Arabic UI support."
+
+[dependencies]
+buildreap-core.workspace = true
+buildreap-engine.workspace = true
+eframe.workspace = true
+egui.workspace = true
+wgpu.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

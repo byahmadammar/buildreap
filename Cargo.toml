@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/buildreap-core",
+    "crates/buildreap-engine",
+    "crates/buildreap-mcp",
+    "crates/buildreap-gui",
+    "crates/buildreap-cli",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["Ahmed Ammar <309700570+byahmadammar@users.noreply.github.com>"]
+repository = "https://github.com/byahmadammar/buildreap"
+
+[workspace.dependencies]
+buildreap-core = { path = "crates/buildreap-core" }
+buildreap-engine = { path = "crates/buildreap-engine" }
+buildreap-mcp = { path = "crates/buildreap-mcp" }
+buildreap-gui = { path = "crates/buildreap-gui" }
+
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+rayon = "1.12"
+walkdir = "2.5"
+ignore = "0.4"
+sha2 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+humantime = "2.1"
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = "0.29"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu_no_default_features"] }
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+wgpu = { version = "30", default-features = false, features = ["std", "dx12", "wgsl"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_RestartManager",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+tempfile = "3.27"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

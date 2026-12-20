@@ -1,0 +1,6 @@
+/target/
+/sandbox_staging/
+/sandbox_results/
+/release_publish_v100/
+*.pdb
+*.corrupt.bak
