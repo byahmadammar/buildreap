@@ -525,8 +525,13 @@ pub fn split_visual_bidi_sections(line: &str) -> Vec<String> {
 }
 
 /// Builds an [`egui::text::LayoutJob`] that isolates Arabic RTL runs from
-/// embedded ASCII/numeric LTR runs as independent sections so `harfrust`
-/// shapes Arabic natively RTL without reversing numbers or technical tokens.
+/// embedded ASCII/numeric LTR runs as independent, **unmerged** sections so
+/// `harfrust` shapes Arabic natively RTL without reversing numbers or
+/// technical tokens.
+///
+/// NOTE: pushes directly to `job.sections` rather than calling
+/// `LayoutJob::append`, because `epaint 0.38`'s `append` silently merges
+/// adjacent sections that share the same `TextFormat` and `leading_space == 0.0`.
 pub fn bidi_layout_job(
     text: &str,
     font_id: egui::FontId,
@@ -539,22 +544,30 @@ pub fn bidi_layout_job(
         ..Default::default()
     };
     if !contains_arabic(text) {
-        job.append(text, 0.0, fmt);
+        push_unmerged_section(&mut job, text, fmt);
         return job;
     }
     let mut first_line = true;
     for line in text.split('\n') {
         if !first_line {
-            job.append("\n", 0.0, fmt.clone());
+            push_unmerged_section(&mut job, "\n", fmt.clone());
         }
         first_line = false;
         for section in split_visual_bidi_sections(line) {
             if !section.is_empty() {
-                job.append(&section, 0.0, fmt.clone());
+                push_unmerged_section(&mut job, &section, fmt.clone());
             }
         }
     }
     job
+}
+
+fn push_unmerged_section(job: &mut egui::text::LayoutJob, text: &str, format: egui::TextFormat) {
+    let start = job.text.len();
+    job.text.push_str(text);
+    let range = egui::text::ByteIndex(start)..egui::text::ByteIndex(job.text.len());
+    job.sections
+        .push(egui::text::LayoutSection::new(range, format));
 }
 
 #[allow(dead_code)]
@@ -1183,5 +1196,33 @@ mod tests {
             modal_check.iter().any(|s| s == "NTFS"),
             "got {modal_check:?}"
         );
+    }
+
+    #[test]
+    fn bidi_layout_job_keeps_sections_unmerged() {
+        let font = egui::FontId::proportional(12.0);
+        let color = egui::Color32::WHITE;
+
+        let age_job = bidi_layout_job("68 يوم", font.clone(), color);
+        assert_eq!(age_job.sections.len(), 3, "expected [يوم, ' ', 68]");
+        let age_slices: Vec<&str> = age_job
+            .sections
+            .iter()
+            .map(|s| &age_job.text[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
+        assert_eq!(age_slices, vec!["يوم", " ", "68"]);
+
+        let ntfs_job = bidi_layout_job("حسابات قرص NTFS", font, color);
+        assert_eq!(
+            ntfs_job.sections.len(),
+            3,
+            "expected [NTFS, ' ', حسابات قرص]"
+        );
+        let ntfs_slices: Vec<&str> = ntfs_job
+            .sections
+            .iter()
+            .map(|s| &ntfs_job.text[s.byte_range.start.0..s.byte_range.end.0])
+            .collect();
+        assert_eq!(ntfs_slices, vec!["NTFS", " ", "حسابات قرص"]);
     }
 }
