@@ -73,9 +73,10 @@ Generic disk cleaners count logical file sizes, break active builds, follow NTFS
 
 ### Install
 - **Portable ZIP** — Download `BuildReap-v1.0.0-win-x64-Portable.zip` from [Releases](https://github.com/byahmadammar/buildreap/releases/latest), unzip anywhere, and double-click `buildreap.exe`.
-- **Scoop** (manifest included in [`packaging/buildreap.json`](packaging/buildreap.json)):
+- **Scoop** (Official Bucket — automatic `SHA-256` verification & persistent `data\`):
   ```powershell
-  scoop install .\packaging\buildreap.json
+  scoop bucket add byahmadammar https://github.com/byahmadammar/scoop-bucket
+  scoop install buildreap
   ```
 - **WinGet** (manifests included in [`packaging/winget/`](packaging/winget/)):
   ```powershell
