@@ -684,7 +684,10 @@ mod win {
     /// Scan `root` iteratively without EVER recursing into any reparse point (junction/symlink),
     /// and unlink ONLY the reparse stub itself (`RemoveDirectoryW` for reparse dirs,
     /// `DeleteFileW` for reparse files). Fails closed on unexpected scan errors.
-    pub fn unlink_reparse_stubs_recursive(root: &Path) -> Result<u64, EngineError> {
+    ///
+    /// Returns `(stubs_unlinked, direct_root_modified)` where `direct_root_modified` is `true`
+    /// when a direct child stub of `root` was unlinked (legitimately updating `root`'s NTFS mtime).
+    pub fn unlink_reparse_stubs_recursive(root: &Path) -> Result<(u64, bool), EngineError> {
         let (_, _, root_is_reparse) = capture_root_identity(root)?;
         if root_is_reparse {
             return Err(EngineError::ReparseEscapeRejected {
@@ -695,6 +698,7 @@ mod win {
 
         let mut stack = vec![root.to_path_buf()];
         let mut stubs_unlinked: u64 = 0;
+        let mut direct_root_modified = false;
 
         while let Some(dir) = stack.pop() {
             // TOCTOU guard: re-check that `dir` itself has not been swapped to a reparse point
@@ -708,6 +712,9 @@ mod win {
                 }
                 remove_dir_wide(&dir)?;
                 stubs_unlinked += 1;
+                if dir.parent() == Some(root) {
+                    direct_root_modified = true;
+                }
                 continue;
             }
 
@@ -741,6 +748,9 @@ mod win {
                             delete_file_wide(&child)?;
                         }
                         stubs_unlinked += 1;
+                        if dir == root {
+                            direct_root_modified = true;
+                        }
                     } else if is_dir {
                         stack.push(child);
                     }
@@ -761,7 +771,7 @@ mod win {
             }
         }
 
-        Ok(stubs_unlinked)
+        Ok((stubs_unlinked, direct_root_modified))
     }
 
     /// Parallel handle-verified fast purge immune to NTFS junctions and symlinks.
@@ -971,7 +981,7 @@ mod win {
         validate_path_not_blocked(&entry.path)?;
         verify_ancestor_chain_no_escape(&entry.path, entry.project_root.as_deref())?;
         verify_anchor_still_present(entry)?;
-        verify_root_identity_matches(entry)?;
+        let (_, expected_file_id) = verify_root_identity_matches(entry)?;
 
         let root_meta = std::fs::symlink_metadata(&entry.path).map_err(|e| {
             EngineError::IoError(format!(
@@ -987,15 +997,37 @@ mod win {
             });
         }
 
-        let stubs_unlinked = if root_meta.is_dir() {
+        let (stubs_unlinked, direct_root_modified) = if root_meta.is_dir() {
             unlink_reparse_stubs_recursive(&entry.path)?
         } else {
-            0
+            (0, false)
         };
 
-        // TOCTOU defense-in-depth: re-verify ancestor chain and root identity right before SHFileOperationW
+        // TOCTOU defense-in-depth: re-verify ancestor chain and root identity right before SHFileOperationW.
+        // If we just unlinked a direct child stub of `root`, NTFS legitimately updated `root`'s mtime,
+        // so still enforce `!is_reparse` and exact file-ID match while skipping only the mtime drift check.
         verify_ancestor_chain_no_escape(&entry.path, entry.project_root.as_deref())?;
-        verify_root_identity_matches(entry)?;
+        if direct_root_modified {
+            let (_, cur_file_id, cur_is_reparse) = capture_root_identity(&entry.path)?;
+            if cur_is_reparse {
+                return Err(EngineError::ReparseEscapeRejected {
+                    path: entry.path.clone(),
+                    detail: "target root has FILE_ATTRIBUTE_REPARSE_POINT set before RecycleBin"
+                        .to_string(),
+                });
+            }
+            if expected_file_id.is_some() && cur_file_id != expected_file_id {
+                return Err(EngineError::ToctouMismatch {
+                    path: entry.path.clone(),
+                    detail: format!(
+                        "root file ID changed before RecycleBin (expected {:?}, actual {:?})",
+                        expected_file_id, cur_file_id
+                    ),
+                });
+            }
+        } else {
+            verify_root_identity_matches(entry)?;
+        }
 
         // SHFileOperationW expects a standard Windows path (no \\?\ prefix) double-NUL terminated
         let display_path =
