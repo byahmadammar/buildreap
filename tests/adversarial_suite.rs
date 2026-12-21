@@ -1,6 +1,1088 @@
+use buildreap_core::{scan, ArtifactCategory, SafetyClass, ScanOptions};
+use buildreap_engine::{
+    add_keep_path, build_dry_run_plan, compute_plan_sha256, execute_cleanup_plan, load_keep_list,
+    validate_path_not_blocked, CleanupMode, CleanupPlan, EngineError,
+};
+use buildreap_mcp::handle_mcp_jsonrpc_message;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::tempdir;
+
+// ---------------------------------------------------------------------------
+// Self-contained pure-Rust SHA-256 (FIPS 180-4) so no extra Cargo dep needed.
+// ---------------------------------------------------------------------------
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{:08x}", word));
+    }
+    out
+}
+
+fn snapshot_dir_hashes(root: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).expect("read canary dir") {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).expect("metadata");
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("rel")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let bytes = fs::read(&path).expect("read file");
+                map.insert(rel, sha256_hex(&bytes));
+            }
+        }
+    }
+    map
+}
+
+#[cfg(windows)]
+fn to_wide_null(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    wide
+}
+
+#[cfg(windows)]
+fn set_mtime_secs_ago(path: &Path, secs_ago: u64) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, SetFileTime, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+    };
+
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let target_unix = now_secs.saturating_sub(secs_ago);
+    let ticks = target_unix
+        .saturating_mul(10_000_000)
+        .saturating_add(EPOCH_DIFF_100NS);
+    let ft = FILETIME {
+        dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let wide = to_wide_null(path);
+    unsafe {
+        let handle = CreateFileW(
+            wide.as_ptr(),
+            FILE_WRITE_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        assert_ne!(
+            handle, INVALID_HANDLE_VALUE,
+            "failed to open {:?} to set mtime",
+            path
+        );
+        let ok = SetFileTime(handle, std::ptr::null(), &ft, &ft);
+        CloseHandle(handle);
+        assert_ne!(ok, 0, "SetFileTime failed for {:?}", path);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_mtime_secs_ago(_path: &Path, _secs_ago: u64) {}
+
+fn set_mtime_days_ago(path: &Path, days: u64) {
+    set_mtime_secs_ago(path, days * 86_400);
+}
+
+#[cfg(windows)]
+fn create_ntfs_junction(link: &Path, target: &Path) {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let output = Command::new("cmd")
+        .args([
+            "/c",
+            "mklink",
+            "/J",
+            &link.to_string_lossy(),
+            &target.to_string_lossy(),
+        ])
+        .output()
+        .expect("spawn mklink /J");
+    assert!(
+        output.status.success(),
+        "mklink /J failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let meta = fs::symlink_metadata(link).expect("junction metadata");
+    assert_ne!(
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT,
+        0,
+        "expected FILE_ATTRIBUTE_REPARSE_POINT on {:?}",
+        link
+    );
+}
+
+fn create_stale_rust_project(parent: &Path, name: &str, age_days: u64) -> (PathBuf, PathBuf) {
+    let proj = parent.join(name);
+    let target = proj.join("target");
+    let debug = target.join("debug");
+    let deps = debug.join("deps");
+    let fp = debug.join(".fingerprint");
+    fs::create_dir_all(&deps).unwrap();
+    fs::create_dir_all(&fp).unwrap();
+    let cargo_toml = proj.join("Cargo.toml");
+    fs::write(
+        &cargo_toml,
+        format!(
+            "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            name
+        ),
+    )
+    .unwrap();
+    let tag = target.join("CACHEDIR.TAG");
+    fs::write(&tag, "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+    let rustc_info = target.join(".rustc_info.json");
+    fs::write(&rustc_info, r#"{"rustc_fingerprint":12345}"#).unwrap();
+    let artifact = deps.join("dummy_artifact.rlib");
+    fs::write(&artifact, vec![0xABu8; 64 * 1024]).unwrap();
+
+    for p in [
+        &artifact,
+        &rustc_info,
+        &tag,
+        &cargo_toml,
+        &fp,
+        &deps,
+        &debug,
+        &target,
+        &proj,
+    ] {
+        set_mtime_days_ago(p, age_days);
+    }
+    (proj, target)
+}
+
+fn create_canary_dir(root: &Path) -> (PathBuf, BTreeMap<String, String>) {
+    let canary = root.join("external_canary");
+    let nested = canary.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(
+        canary.join("important.txt"),
+        b"CRITICAL CANARY DATA - DO NOT DELETE",
+    )
+    .unwrap();
+    fs::write(canary.join("ledger.bin"), vec![0x42u8; 32 * 1024]).unwrap();
+    fs::write(nested.join("keys.dat"), b"0123456789abcdef-canary-secret").unwrap();
+    let hashes = snapshot_dir_hashes(&canary);
+    assert_eq!(hashes.len(), 3);
+    (canary, hashes)
+}
+
+fn controlled_scan_opts(root: &Path, min_age_secs: u64) -> ScanOptions {
+    ScanOptions {
+        roots: vec![root.to_path_buf()],
+        min_age_secs,
+        include_ai_caches: false,
+        include_global_caches: false,
+        include_recent_as_review: true,
+        pinned_keep_paths: Vec::new(),
+        max_depth: Some(12),
+    }
+}
+
+fn flip_one_hex_char(hash: &str) -> String {
+    let mut chars: Vec<char> = hash.chars().collect();
+    let last = chars.len() - 1;
+    chars[last] = if chars[last] == '0' { '1' } else { '0' };
+    chars.into_iter().collect()
+}
+
+// ---------------------------------------------------------------------------
+// 1. Junction escape canary survives FastPurge
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
 #[test]
-fn scaffold_placeholder_compiles() {
-    let opts = buildreap_core::ScanOptions::default();
-    let report = buildreap_core::scan(&opts);
-    assert_eq!(report.dirs_visited, 0);
+fn junction_escape_canary_survives_fast_purge() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    let (canary, before_hashes) = create_canary_dir(tmp.path());
+    let (_proj, target) = create_stale_rust_project(&ws, "trap_fast", 45);
+    let trap = target.join("junction_trap");
+    create_ntfs_junction(&trap, &canary);
+    // Re-backdate target dir after creating junction inside it.
+    set_mtime_days_ago(&target, 45);
+
+    let report = scan(&controlled_scan_opts(&ws, 14 * 86_400));
+    let item = report
+        .items
+        .iter()
+        .find(|i| i.path == target)
+        .expect("scanner must detect stale Rust target");
+    assert_eq!(item.safety, SafetyClass::SafeStale);
+
+    let plan =
+        build_dry_run_plan(std::slice::from_ref(item), CleanupMode::FastPurge, false).unwrap();
+    let receipt = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        receipt.succeeded_count, 1,
+        "expected target purge success: {:?}",
+        receipt.results
+    );
+    assert!(!target.exists(), "target/ must be removed");
+    assert!(canary.exists(), "external canary dir must survive!");
+    assert_eq!(
+        snapshot_dir_hashes(&canary),
+        before_hashes,
+        "100% of external canary files must survive byte-for-byte intact"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Junction escape canary survives RecycleBin
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn junction_escape_canary_survives_recycle_bin() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    let (canary, before_hashes) = create_canary_dir(tmp.path());
+    let (_proj, target) = create_stale_rust_project(&ws, "trap_recycle", 45);
+    let trap = target.join("junction_trap");
+    create_ntfs_junction(&trap, &canary);
+    set_mtime_days_ago(&target, 45);
+
+    let report = scan(&controlled_scan_opts(&ws, 14 * 86_400));
+    let item = report
+        .items
+        .iter()
+        .find(|i| i.path == target)
+        .expect("scanner must detect stale Rust target");
+    assert_eq!(item.safety, SafetyClass::SafeStale);
+
+    let plan =
+        build_dry_run_plan(std::slice::from_ref(item), CleanupMode::RecycleBin, false).unwrap();
+    let receipt = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &plan,
+        CleanupMode::RecycleBin,
+        true,
+        Some(&data),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        receipt.succeeded_count, 1,
+        "expected RecycleBin purge success: {:?}",
+        receipt.results
+    );
+    assert!(!target.exists(), "target/ must be removed");
+    assert!(
+        canary.exists(),
+        "external canary dir must survive RecycleBin!"
+    );
+    assert_eq!(
+        snapshot_dir_hashes(&canary),
+        before_hashes,
+        "100% of external canary files must survive RecycleBin byte-for-byte intact"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. TOCTOU mismatch and plan SHA-256 tamper rejected
+// ---------------------------------------------------------------------------
+#[test]
+fn toctou_and_plan_hash_tamper_rejected() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    let (_proj, target) = create_stale_rust_project(&ws, "toctou_proj", 60);
+    let report = scan(&controlled_scan_opts(&ws, 14 * 86_400));
+    let item = report
+        .items
+        .iter()
+        .find(|i| i.path == target)
+        .expect("scanner must find target");
+
+    // Case A: tamper 1 hex char in plan_sha256 -> InvalidPlanHash
+    let mut tampered_plan =
+        build_dry_run_plan(std::slice::from_ref(item), CleanupMode::FastPurge, false).unwrap();
+    tampered_plan.plan_sha256 = flip_one_hex_char(&tampered_plan.plan_sha256);
+    let tamper_err = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &tampered_plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    )
+    .expect_err("tampered SHA-256 must be rejected");
+    assert!(
+        matches!(tamper_err, EngineError::InvalidPlanHash { .. }),
+        "expected InvalidPlanHash, got {:?}",
+        tamper_err
+    );
+    assert!(
+        target.exists(),
+        "target must remain untouched after tamper rejection"
+    );
+
+    // Case B: modify target root mtime after plan creation -> ToctouMismatch
+    let valid_plan =
+        build_dry_run_plan(std::slice::from_ref(item), CleanupMode::FastPurge, false).unwrap();
+    set_mtime_days_ago(&target, 2); // shift mtime substantially
+    let toctou_res = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &valid_plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    );
+    match toctou_res {
+        Err(EngineError::ToctouMismatch { .. }) => {}
+        Ok(receipt) => {
+            assert_eq!(
+                receipt.succeeded_count, 0,
+                "TOCTOU-mutated target must not be deleted"
+            );
+            assert!(
+                receipt
+                    .results
+                    .iter()
+                    .any(|r| r.skipped_or_rejected && r.message.to_lowercase().contains("toctou")),
+                "expected TOCTOU rejection detail, got {:?}",
+                receipt.results
+            );
+        }
+        Err(other) => panic!("expected ToctouMismatch, got {:?}", other),
+    }
+    assert!(
+        target.join("CACHEDIR.TAG").exists(),
+        "target contents must remain intact after TOCTOU mismatch"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Immutable blocklist rejects system, user, .git, source & lockfiles
+// ---------------------------------------------------------------------------
+#[test]
+fn immutable_blocklist_rejects_system_user_git_source_lockfiles() {
+    let mut blocked_paths = vec![
+        PathBuf::from(r"C:\"),
+        PathBuf::from(r"C:\Windows"),
+        PathBuf::from(r"C:\Program Files"),
+        PathBuf::from(r"C:\foo"),
+        PathBuf::from(r"C:\repo\.git"),
+        PathBuf::from(r"C:\repo\.git\HEAD"),
+        PathBuf::from(r"C:\repo\src\main.rs"),
+        PathBuf::from(r"C:\repo\Cargo.lock"),
+        PathBuf::from(r"C:\repo\package-lock.json"),
+        PathBuf::from(r"C:\repo\uv.lock"),
+    ];
+
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let home = PathBuf::from(profile);
+        blocked_paths.push(home.clone());
+        blocked_paths.push(home.join("Desktop"));
+        blocked_paths.push(home.join("Documents"));
+    }
+
+    for p in blocked_paths {
+        let res = validate_path_not_blocked(&p);
+        assert!(
+            matches!(res, Err(EngineError::BlockedPath { .. })),
+            "expected BlockedPath for {:?}, got {:?}",
+            p,
+            res
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. False-positive immunity for bare target/build/bin folders
+// ---------------------------------------------------------------------------
+#[test]
+fn false_positive_immunity_bare_build_and_target() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path();
+
+    let decoy_target = ws.join("marketing").join("target");
+    let decoy_build = ws.join("photos").join("build");
+    let decoy_bin = ws.join("notes").join("bin");
+    fs::create_dir_all(&decoy_target).unwrap();
+    fs::create_dir_all(&decoy_build).unwrap();
+    fs::create_dir_all(&decoy_bin).unwrap();
+
+    fs::write(decoy_target.join("q4_goals.xlsx"), b"fake xlsx").unwrap();
+    fs::write(decoy_build.join("house.jpg"), b"fake jpg").unwrap();
+    fs::write(decoy_bin.join("summary.txt"), b"fake txt").unwrap();
+
+    for p in [&decoy_target, &decoy_build, &decoy_bin] {
+        set_mtime_days_ago(p, 90);
+    }
+
+    let report = scan(&controlled_scan_opts(ws, 14 * 86_400));
+    assert!(
+        report.items.is_empty(),
+        "decoy generic folders must produce 0 matches, got: {:?}",
+        report.items
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. NTFS hardlink deduplication accuracy (intra-candidate & cross-dir)
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn ntfs_hardlink_deduplication_accuracy() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    // Part A: Intra-candidate hardlink inside Rust target/
+    let (_proj, target) = create_stale_rust_project(&ws, "hl_rust", 45);
+    let payload_size: u64 = 1024 * 1024; // 1 MiB
+    let file_a = target.join("a.bin");
+    let file_b = target.join("b.bin");
+    fs::write(&file_a, vec![0x5Au8; payload_size as usize]).unwrap();
+    fs::hard_link(&file_a, &file_b).unwrap();
+    set_mtime_days_ago(&file_a, 45);
+    set_mtime_days_ago(&file_b, 45);
+    set_mtime_days_ago(&target, 45);
+
+    // Part B: Cross-directory external hardlink (pnpm_store <-> app/node_modules)
+    let store = tmp.path().join("pnpm_store");
+    let app = ws.join("hl_app");
+    let nm = app.join("node_modules");
+    let pkg = nm.join("leftpad");
+    fs::create_dir_all(&store).unwrap();
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(app.join("package.json"), r#"{"name":"hl_app"}"#).unwrap();
+    fs::write(app.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+    fs::write(nm.join(".modules.yaml"), "packageManager: pnpm@9.0.0\n").unwrap();
+    let store_blob = store.join("pkg.bin");
+    let nm_blob = pkg.join("pkg.bin");
+    let ext_size: u64 = 2 * 1024 * 1024; // 2 MiB
+    fs::write(&store_blob, vec![0x77u8; ext_size as usize]).unwrap();
+    fs::hard_link(&store_blob, &nm_blob).unwrap();
+    set_mtime_days_ago(&store_blob, 45);
+    set_mtime_days_ago(&nm_blob, 45);
+    set_mtime_days_ago(&nm, 45);
+    set_mtime_days_ago(&app, 45);
+
+    let report = scan(&controlled_scan_opts(&ws, 14 * 86_400));
+
+    let rust_item = report
+        .items
+        .iter()
+        .find(|i| i.path == target)
+        .expect("rust target detected");
+    // Logical includes both 1 MiB links (> 2 MiB), physical counts the shared inode ONCE (< 1.5 MiB)
+    assert!(
+        rust_item.logical_bytes >= 2 * payload_size,
+        "logical_bytes should count both links: {}",
+        rust_item.logical_bytes
+    );
+    assert!(
+        rust_item.physical_bytes < 2 * payload_size,
+        "physical_bytes must deduplicate intra-candidate hardlink: logical={} physical={}",
+        rust_item.logical_bytes,
+        rust_item.physical_bytes
+    );
+    assert!(
+        rust_item.reclaimable_bytes >= payload_size,
+        "intra-candidate hardlink IS reclaimable when whole target deleted: {}",
+        rust_item.reclaimable_bytes
+    );
+
+    let nm_item = report
+        .items
+        .iter()
+        .find(|i| i.path == nm)
+        .expect("node_modules detected");
+    assert!(
+        nm_item.shared_hardlink_bytes >= ext_size,
+        "cross-dir external hardlink must report shared_hardlink_bytes >= 2 MiB, got {}",
+        nm_item.shared_hardlink_bytes
+    );
+    assert!(
+        nm_item.reclaimable_bytes < ext_size,
+        "reclaimable_bytes must exclude externally hardlinked inode, got {}",
+        nm_item.reclaimable_bytes
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Active-project shield: exclusive lock, dirty git, bare .venv, keep list
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn active_project_shield_locks_dirty_git_and_pinned() {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+    };
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    // 1. Exclusive open Win32 handle (dwShareMode = 0) on target/.cargo-lock
+    let (_locked_proj, locked_target) = create_stale_rust_project(&ws, "locked_proj", 45);
+    let lock_file = locked_target.join(".cargo-lock");
+    let wide = to_wide_null(&lock_file);
+    let lock_handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0, // dwShareMode = 0 -> exclusive lock
+            std::ptr::null(),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(
+        lock_handle, INVALID_HANDLE_VALUE,
+        "failed to lock .cargo-lock"
+    );
+    set_mtime_days_ago(&locked_target, 45);
+
+    // 2. Dirty recent git working-tree edit
+    let (dirty_proj, dirty_target) = create_stale_rust_project(&ws, "dirty_git_proj", 60);
+    fs::create_dir_all(dirty_proj.join(".git")).unwrap();
+    fs::write(
+        dirty_proj.join(".git").join("HEAD"),
+        "ref: refs/heads/main\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dirty_proj.join("src")).unwrap();
+    // Recent source edit (now!)
+    fs::write(
+        dirty_proj.join("src").join("lib.rs"),
+        "pub fn active() {}\n",
+    )
+    .unwrap();
+
+    // 3. .venv without lockfile -> ReviewFirst (setup.py anchors rule without lockfile/pyproject/requirements)
+    let venv_proj = ws.join("bare_venv_proj");
+    let venv_dir = venv_proj.join(".venv");
+    fs::create_dir_all(venv_dir.join("Scripts")).unwrap();
+    let setup_py = venv_proj.join("setup.py");
+    fs::write(
+        &setup_py,
+        "from setuptools import setup\nsetup(name='bare')\n",
+    )
+    .unwrap();
+    fs::write(venv_dir.join("pyvenv.cfg"), "home = C:\\Python312\n").unwrap();
+    fs::write(venv_dir.join("Scripts").join("python.exe"), b"stub").unwrap();
+    set_mtime_days_ago(&setup_py, 45);
+    set_mtime_days_ago(&venv_dir, 45);
+    set_mtime_days_ago(&venv_proj, 45);
+
+    // 4. Pinned keep_list.json -> PinnedKeep
+    let (_pinned_proj, pinned_target) = create_stale_rust_project(&ws, "pinned_proj", 60);
+    let keep_list = add_keep_path(
+        &pinned_target,
+        Some("never delete".to_string()),
+        Some(&data),
+    )
+    .expect("add_keep_path");
+
+    let mut opts = controlled_scan_opts(&ws, 14 * 86_400);
+    opts.pinned_keep_paths = keep_list.entries.iter().map(|e| e.path.clone()).collect();
+
+    let report = scan(&opts);
+
+    // Release exclusive lock right after scan so cleanup can succeed cleanly.
+    unsafe {
+        CloseHandle(lock_handle);
+    }
+
+    let locked_item = report
+        .items
+        .iter()
+        .find(|i| i.path == locked_target)
+        .expect("locked target detected");
+    assert_eq!(locked_item.safety, SafetyClass::LockedActive);
+    assert!(
+        build_dry_run_plan(
+            std::slice::from_ref(locked_item),
+            CleanupMode::FastPurge,
+            true
+        )
+        .is_err(),
+        "engine must reject LockedActive item"
+    );
+
+    let dirty_item = report
+        .items
+        .iter()
+        .find(|i| i.path == dirty_target)
+        .expect("dirty git target detected");
+    assert_ne!(
+        dirty_item.safety,
+        SafetyClass::SafeStale,
+        "dirty recent git project must be shielded (not SafeStale)"
+    );
+
+    let venv_item = report
+        .items
+        .iter()
+        .find(|i| i.path == venv_dir)
+        .expect("bare .venv detected");
+    assert_eq!(
+        venv_item.safety,
+        SafetyClass::ReviewFirst,
+        ".venv without lockfile must be ReviewFirst"
+    );
+
+    let pinned_item = report
+        .items
+        .iter()
+        .find(|i| i.path == pinned_target)
+        .expect("pinned target detected");
+    assert_eq!(pinned_item.safety, SafetyClass::PinnedKeep);
+    assert!(
+        build_dry_run_plan(
+            std::slice::from_ref(pinned_item),
+            CleanupMode::FastPurge,
+            true
+        )
+        .is_err(),
+        "engine must reject PinnedKeep item"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. MCP JSON-RPC roundtrip & adversarial rejection
+// ---------------------------------------------------------------------------
+#[test]
+fn mcp_jsonrpc_roundtrip_and_adversarial_rejection() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    let (_proj, target) = create_stale_rust_project(&ws, "mcp_stale", 45);
+    let venv_proj = ws.join("mcp_venv_review");
+    let venv_dir = venv_proj.join(".venv");
+    fs::create_dir_all(venv_dir.join("Scripts")).unwrap();
+    fs::write(venv_dir.join("pyvenv.cfg"), "home = C:\\Python312\n").unwrap();
+    set_mtime_days_ago(&venv_dir, 45);
+    set_mtime_days_ago(&venv_proj, 45);
+
+    // initialize
+    let init_resp: Value = serde_json::from_str(
+        &handle_mcp_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "adversarial-test", "version": "1.0"}
+                }
+            })
+            .to_string(),
+            Some(&data),
+        )
+        .expect("initialize response"),
+    )
+    .unwrap();
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "buildreap");
+
+    // notifications/initialized -> None
+    let notif = handle_mcp_jsonrpc_message(
+        &json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })
+        .to_string(),
+        Some(&data),
+    );
+    assert!(notif.is_none(), "notification must return None");
+
+    // ping
+    let ping_resp: Value = serde_json::from_str(
+        &handle_mcp_jsonrpc_message(
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}).to_string(),
+            Some(&data),
+        )
+        .expect("ping response"),
+    )
+    .unwrap();
+    assert!(ping_resp["error"].is_null());
+
+    // tools/list
+    let tools_resp: Value = serde_json::from_str(
+        &handle_mcp_jsonrpc_message(
+            &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}).to_string(),
+            Some(&data),
+        )
+        .expect("tools/list response"),
+    )
+    .unwrap();
+    let tools = tools_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"scan_developer_bloat"));
+    assert!(names.contains(&"preview_cleanup_plan"));
+    assert!(names.contains(&"reclaim_approved_plan"));
+
+    // scan_developer_bloat
+    let scan_resp: Value = serde_json::from_str(
+        &handle_mcp_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "scan_developer_bloat",
+                    "arguments": {
+                        "paths": [ws.to_string_lossy()],
+                        "older_than": "14d",
+                        "include_ai_caches": false,
+                        "include_global_caches": false
+                    }
+                }
+            })
+            .to_string(),
+            Some(&data),
+        )
+        .expect("scan response"),
+    )
+    .unwrap();
+    assert_ne!(scan_resp["result"]["isError"], Value::Bool(true));
+
+    // preview_cleanup_plan (only SafeStale included by default)
+    let preview_resp: Value = serde_json::from_str(
+        &handle_mcp_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "preview_cleanup_plan",
+                    "arguments": {
+                        "paths": [ws.to_string_lossy()],
+                        "older_than": "14d",
+                        "include_ai_caches": false,
+                        "mode": "fast_purge"
+                    }
+                }
+            })
+            .to_string(),
+            Some(&data),
+        )
+        .expect("preview response"),
+    )
+    .unwrap();
+    assert_ne!(preview_resp["result"]["isError"], Value::Bool(true));
+    let preview_text = preview_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("preview text payload");
+    let preview_json: Value = serde_json::from_str(preview_text).expect("preview json");
+    let plan_val = if preview_json.get("plan").is_some() {
+        preview_json["plan"].clone()
+    } else {
+        preview_json.clone()
+    };
+    let plan_sha = plan_val["plan_sha256"]
+        .as_str()
+        .expect("plan_sha256")
+        .to_string();
+    assert_eq!(plan_sha.len(), 64);
+
+    // Reject bad plan_sha256
+    let bad_hash_resp: Value = serde_json::from_str(
+        &handle_mcp_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "reclaim_approved_plan",
+                    "arguments": {
+                        "plan": plan_val,
+                        "plan_sha256": flip_one_hex_char(&plan_sha),
+                        "mode": "fast_purge"
+                    }
+                }
+            })
+            .to_string(),
+            Some(&data),
+        )
+        .expect("bad hash response"),
+    )
+    .unwrap();
+    assert_eq!(bad_hash_resp["result"]["isError"], Value::Bool(true));
+    assert!(target.exists(), "target must survive bad hash rejection");
+
+    // Reject ReviewFirst entry injected into plan (even when validly re-signed!)
+    let mut review_plan: CleanupPlan = serde_json::from_value(plan_val.clone()).unwrap();
+    let mut fake_entry = review_plan.entries[0].clone();
+    fake_entry.path = venv_dir.clone();
+    fake_entry.project_root = Some(venv_proj.clone());
+    fake_entry.safety = SafetyClass::ReviewFirst;
+    review_plan.entries.push(fake_entry);
+    let review_sha = compute_plan_sha256(&review_plan.entries, review_plan.schema_version);
+    review_plan.plan_sha256 = review_sha.clone();
+    let review_reject: Value = serde_json::from_str(
+        &handle_mcp_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "reclaim_approved_plan",
+                    "arguments": {
+                        "plan": review_plan,
+                        "plan_sha256": review_sha,
+                        "mode": "fast_purge"
+                    }
+                }
+            })
+            .to_string(),
+            Some(&data),
+        )
+        .expect("review rejection response"),
+    )
+    .unwrap();
+    assert_eq!(review_reject["result"]["isError"], Value::Bool(true));
+    assert!(venv_dir.exists());
+
+    // Reject blocked path (even when validly re-signed!)
+    let mut blocked_plan: CleanupPlan = serde_json::from_value(plan_val.clone()).unwrap();
+    blocked_plan.entries[0].path = PathBuf::from(r"C:\Windows");
+    let blocked_sha = compute_plan_sha256(&blocked_plan.entries, blocked_plan.schema_version);
+    blocked_plan.plan_sha256 = blocked_sha.clone();
+    let blocked_reject: Value = serde_json::from_str(
+        &handle_mcp_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "reclaim_approved_plan",
+                    "arguments": {
+                        "plan": blocked_plan,
+                        "plan_sha256": blocked_sha,
+                        "mode": "fast_purge"
+                    }
+                }
+            })
+            .to_string(),
+            Some(&data),
+        )
+        .expect("blocked rejection response"),
+    )
+    .unwrap();
+    assert_eq!(blocked_reject["result"]["isError"], Value::Bool(true));
+
+    // Valid reclaim_approved_plan succeeds and removes stale target only
+    let ok_resp: Value = serde_json::from_str(
+        &handle_mcp_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "reclaim_approved_plan",
+                    "arguments": {
+                        "plan": plan_val,
+                        "plan_sha256": plan_sha,
+                        "mode": "fast_purge"
+                    }
+                }
+            })
+            .to_string(),
+            Some(&data),
+        )
+        .expect("valid reclaim response"),
+    )
+    .unwrap();
+    assert_ne!(
+        ok_resp["result"]["isError"],
+        Value::Bool(true),
+        "valid reclaim failed: {}",
+        ok_resp
+    );
+    assert!(!target.exists(), "stale target should be reclaimed");
+    assert!(venv_dir.exists(), "ReviewFirst .venv must remain untouched");
+}
+
+// ---------------------------------------------------------------------------
+// 9. Corrupted keep_list.json resilience & backup
+// ---------------------------------------------------------------------------
+#[test]
+fn corrupted_keep_list_resilience() {
+    let tmp = tempdir().unwrap();
+    let keep_path = tmp.path().join("keep_list.json");
+    let garbage = b"{not valid json [[[ corrupt!";
+    fs::write(&keep_path, garbage).unwrap();
+
+    let list = load_keep_list(Some(tmp.path()));
+    assert!(
+        list.warning.is_some(),
+        "expected warning on corrupt keep_list.json"
+    );
+    assert!(list.entries.is_empty(), "expected empty entries fallback");
+
+    let bak_path = tmp.path().join("keep_list.json.corrupt.bak");
+    assert!(bak_path.exists(), "expected .corrupt.bak backup file");
+    assert_eq!(
+        fs::read(&bak_path).unwrap(),
+        garbage,
+        "backup must preserve exact original corrupt bytes"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. Empty and nonexistent roots handled gracefully
+// ---------------------------------------------------------------------------
+#[test]
+fn empty_and_nonexistent_roots_graceful() {
+    let tmp = tempdir().unwrap();
+    let missing = tmp.path().join("does_not_exist_9999");
+
+    let opts = ScanOptions {
+        roots: vec![missing],
+        min_age_secs: 14 * 86_400,
+        include_ai_caches: false,
+        include_global_caches: false,
+        include_recent_as_review: true,
+        pinned_keep_paths: Vec::new(),
+        max_depth: Some(6),
+    };
+    let report = scan(&opts);
+    assert_eq!(report.items.len(), 0);
+    assert_eq!(report.total_reclaimable_bytes, 0);
+
+    // Also verify empty roots list does not panic
+    let empty_opts = ScanOptions {
+        roots: Vec::new(),
+        min_age_secs: 14 * 86_400,
+        include_ai_caches: false,
+        include_global_caches: false,
+        include_recent_as_review: false,
+        pinned_keep_paths: Vec::new(),
+        max_depth: Some(4),
+    };
+    let empty_report = scan(&empty_opts);
+    assert_eq!(empty_report.items.len(), 0);
+
+    // Touch ArtifactCategory import cleanly
+    let _ = ArtifactCategory::ProjectArtifact;
 }

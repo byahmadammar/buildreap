@@ -1,0 +1,937 @@
+//! Bilingual English / العربية string table plus pure-Rust Arabic contextual
+//! shaping (Unicode Presentation Forms-B) and visual BiDi reordering for `egui`.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    English,
+    Arabic,
+}
+
+impl Language {
+    #[allow(dead_code)]
+    pub fn is_arabic(self) -> bool {
+        self == Language::Arabic
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Language::English => Language::Arabic,
+            Language::Arabic => Language::English,
+        }
+    }
+}
+
+/// Complete localized UI copy table.
+pub struct Strings {
+    pub app_subtitle: &'static str,
+    pub lang_toggle_label: &'static str,
+    pub add_root_hint: &'static str,
+    pub add_root_btn: &'static str,
+    pub rescan_btn: &'static str,
+    pub scanning_badge: &'static str,
+    pub reclaimed_session: &'static str,
+
+    // KPI Cards
+    pub kpi_reclaimable_safe: &'static str,
+    pub kpi_total_physical: &'static str,
+    pub kpi_selected_clean: &'static str,
+    pub kpi_shielded_active: &'static str,
+
+    // Drive Bar
+    pub drive_space_title: &'static str,
+    pub drive_reclaim_proj: &'static str,
+    pub drive_free_now: &'static str,
+    pub drive_free_after: &'static str,
+
+    // Scan progress banner
+    pub scan_in_progress: &'static str,
+    pub scan_dirs: &'static str,
+    pub scan_matches: &'static str,
+    pub scan_found: &'static str,
+    pub scan_summary_done: &'static str,
+
+    // Tabs
+    pub tab_all: &'static str,
+    pub tab_projects: &'static str,
+    pub tab_ai_caches: &'static str,
+    pub tab_shielded: &'static str,
+
+    // Filters
+    pub filter_age_label: &'static str,
+    pub age_all: &'static str,
+    pub search_hint: &'static str,
+    pub select_safe_stale: &'static str,
+    pub clear_selection: &'static str,
+
+    // Table headers
+    pub col_ecosystem: &'static str,
+    pub col_artifact: &'static str,
+    pub col_last_active: &'static str,
+    pub col_reclaimable: &'static str,
+    pub col_safety: &'static str,
+    pub empty_table: &'static str,
+    pub hardlink_dedup_pill: &'static str,
+    pub ago_suffix: &'static str,
+    pub today_label: &'static str,
+
+    // Safety badges
+    pub badge_safe_stale: &'static str,
+    pub badge_review_first: &'static str,
+    pub badge_pinned: &'static str,
+    pub badge_locked: &'static str,
+
+    // Inspector
+    pub inspector_title: &'static str,
+    pub inspector_empty: &'static str,
+    pub inspector_full_path: &'static str,
+    pub inspector_why_safe: &'static str,
+    pub inspector_anchor_proof: &'static str,
+    pub inspector_rule_id: &'static str,
+    pub inspector_last_active: &'static str,
+    pub inspector_lock_detail: &'static str,
+    pub inspector_ntfs_title: &'static str,
+    pub inspector_logical: &'static str,
+    pub inspector_physical: &'static str,
+    pub inspector_reclaimable: &'static str,
+    pub inspector_hardlinks: &'static str,
+    pub inspector_files: &'static str,
+    pub inspector_rebuild_cmd: &'static str,
+    pub copy_btn: &'static str,
+    pub copied_btn: &'static str,
+    pub pin_keep_btn: &'static str,
+    pub unpin_keep_btn: &'static str,
+    pub reparse_warning: &'static str,
+
+    // Bottom bar
+    pub mode_recycle_bin: &'static str,
+    pub mode_fast_purge: &'static str,
+    pub selected_count_label: &'static str,
+    pub dry_run_btn: &'static str,
+    pub reclaim_btn: &'static str,
+
+    // Dry-run modal
+    pub modal_title: &'static str,
+    pub modal_subtitle: &'static str,
+    pub modal_hash_label: &'static str,
+    pub modal_items_label: &'static str,
+    pub modal_total_label: &'static str,
+    pub modal_mode_label: &'static str,
+    pub modal_checks_title: &'static str,
+    pub modal_check_reparse: &'static str,
+    pub modal_check_blocklist: &'static str,
+    pub modal_check_toctou: &'static str,
+    pub modal_cancel: &'static str,
+    pub modal_confirm_execute: &'static str,
+
+    // Execution & receipt
+    pub exec_running: &'static str,
+    pub receipt_title: &'static str,
+    pub receipt_succeeded: &'static str,
+    pub receipt_failed: &'static str,
+    pub receipt_delta: &'static str,
+    pub receipt_path: &'static str,
+    pub dismiss_btn: &'static str,
+}
+
+impl Strings {
+    pub fn for_lang(lang: Language) -> &'static Self {
+        match lang {
+            Language::English => &EN,
+            Language::Arabic => &AR,
+        }
+    }
+}
+
+pub static EN: Strings = Strings {
+    app_subtitle: "Developer Build & AI Bloat Reclaimer",
+    lang_toggle_label: "العربية",
+    add_root_hint: "Add scan folder path (e.g. D:\\Projects)...",
+    add_root_btn: "Add",
+    rescan_btn: "Rescan",
+    scanning_badge: "Scanning",
+    reclaimed_session: "Session Reclaimed",
+
+    kpi_reclaimable_safe: "Reclaimable Safe",
+    kpi_total_physical: "Total Physical Found",
+    kpi_selected_clean: "Selected to Clean",
+    kpi_shielded_active: "Shielded / Active",
+
+    drive_space_title: "Drive Free Space Projection",
+    drive_reclaim_proj: "Selected Reclaim",
+    drive_free_now: "Free Now",
+    drive_free_after: "Projected Free After",
+
+    scan_in_progress: "Scanning directories for verified artifacts & AI model caches...",
+    scan_dirs: "Dirs",
+    scan_matches: "Matches",
+    scan_found: "Found",
+    scan_summary_done: "Scan complete",
+
+    tab_all: "All Reclaimable",
+    tab_projects: "Stale Projects",
+    tab_ai_caches: "AI Models & Caches",
+    tab_shielded: "Pinned / Active Shielded",
+
+    filter_age_label: "Age:",
+    age_all: "All",
+    search_hint: "Search project, ecosystem, model, path...",
+    select_safe_stale: "Select Safe Stale",
+    clear_selection: "Clear",
+
+    col_ecosystem: "Ecosystem",
+    col_artifact: "Artifact / Parent Path",
+    col_last_active: "Last Active",
+    col_reclaimable: "Reclaimable",
+    col_safety: "Safety",
+    empty_table: "No artifacts match the current filter.",
+    hardlink_dedup_pill: "Dedup",
+    ago_suffix: "d ago",
+    today_label: "Today",
+
+    badge_safe_stale: "Safe Stale",
+    badge_review_first: "Review First",
+    badge_pinned: "Pinned",
+    badge_locked: "Locked",
+
+    inspector_title: "Row Inspector",
+    inspector_empty:
+        "Select any artifact row to inspect NTFS accounting, proof anchors, and rebuild commands.",
+    inspector_full_path: "Exact Path",
+    inspector_why_safe: "Why Safe? Verification Proof",
+    inspector_anchor_proof: "Anchor Proof",
+    inspector_rule_id: "Rule ID",
+    inspector_last_active: "Last Active",
+    inspector_lock_detail: "Active Lock Detail",
+    inspector_ntfs_title: "NTFS Disk Accounting",
+    inspector_logical: "Logical Size",
+    inspector_physical: "Physical On Disk",
+    inspector_reclaimable: "True Reclaimable",
+    inspector_hardlinks: "Shared Hardlinks",
+    inspector_files: "File Count",
+    inspector_rebuild_cmd: "Rebuild Command",
+    copy_btn: "Copy",
+    copied_btn: "Copied",
+    pin_keep_btn: "Pin / Keep",
+    unpin_keep_btn: "Unpin",
+    reparse_warning: "Reparse point root detected — purge blocked by safety shield.",
+
+    mode_recycle_bin: "Safe Recycle Bin",
+    mode_fast_purge: "Fast Parallel Purge",
+    selected_count_label: "selected",
+    dry_run_btn: "Dry-Run Simulation",
+    reclaim_btn: "Reclaim Space",
+
+    modal_title: "Cryptographic Dry-Run Simulation",
+    modal_subtitle: "Signed SHA-256 cleanup manifest verified before any file operation.",
+    modal_hash_label: "Plan SHA-256",
+    modal_items_label: "Planned Targets",
+    modal_total_label: "Expected Reclaim",
+    modal_mode_label: "Execution Mode",
+    modal_checks_title: "Active Safety Guarantees",
+    modal_check_reparse: "NTFS Junction & Symlink Escape Immunity",
+    modal_check_blocklist: "Immutable OS / Source / .git / Lockfile Blocklist",
+    modal_check_toctou: "TOCTOU File-ID & Modification Timestamp Lock",
+    modal_cancel: "Cancel",
+    modal_confirm_execute: "Confirm & Execute",
+
+    exec_running: "Executing verified cleanup plan...",
+    receipt_title: "Cleanup Receipt",
+    receipt_succeeded: "Succeeded",
+    receipt_failed: "Failed",
+    receipt_delta: "Real Drive Free Delta",
+    receipt_path: "Receipt File",
+    dismiss_btn: "Dismiss",
+};
+
+pub static AR: Strings = Strings {
+    app_subtitle: "منظف مخلفات البناء ونماذج الذكاء الاصطناعي",
+    lang_toggle_label: "English",
+    add_root_hint: "أضف مسار مجلد للفحص (مثال: D:\\Projects)...",
+    add_root_btn: "إضافة",
+    rescan_btn: "إعادة الفحص",
+    scanning_badge: "جاري الفحص",
+    reclaimed_session: "المسترد بالجلسة",
+
+    kpi_reclaimable_safe: "قابل للاسترداد الآمن",
+    kpi_total_physical: "إجمالي الحجم الفعلي",
+    kpi_selected_clean: "محدد للتنظيف",
+    kpi_shielded_active: "محمي / نشط",
+
+    drive_space_title: "توقعات المساحة الحرة على القرص",
+    drive_reclaim_proj: "المحدد للاسترداد",
+    drive_free_now: "الحرة الآن",
+    drive_free_after: "المتوقعة بعد التنظيف",
+
+    scan_in_progress: "جاري فحص المجلدات للتحقق من المخلفات وكاش النماذج...",
+    scan_dirs: "مجلدات",
+    scan_matches: "مطابقات",
+    scan_found: "المكتشف",
+    scan_summary_done: "اكتمل الفحص",
+
+    tab_all: "الكل القابل للاسترداد",
+    tab_projects: "المشاريع القديمة",
+    tab_ai_caches: "نماذج AI والكاش",
+    tab_shielded: "مثبت / محمي نشط",
+
+    filter_age_label: "العمر:",
+    age_all: "الكل",
+    search_hint: "بحث بالمشروع أو البيئة أو النموذج أو المسار...",
+    select_safe_stale: "تحديد الآمن القديم",
+    clear_selection: "مسح التحديد",
+
+    col_ecosystem: "البيئة",
+    col_artifact: "المخلفات / المسار الأب",
+    col_last_active: "آخر نشاط",
+    col_reclaimable: "المسترد الفعلي",
+    col_safety: "الأمان",
+    empty_table: "لا توجد عناصر مطابقة للفلتر الحالي.",
+    hardlink_dedup_pill: "مخصوم",
+    ago_suffix: " يوم",
+    today_label: "اليوم",
+
+    badge_safe_stale: "آمن قديم",
+    badge_review_first: "راجع أولاً",
+    badge_pinned: "مثبت",
+    badge_locked: "مقفل",
+
+    inspector_title: "فاحص العنصر",
+    inspector_empty: "اختر أي عنصر لعرض حسابات NTFS وإثبات الأمان وأمر إعادة البناء.",
+    inspector_full_path: "المسار الكامل",
+    inspector_why_safe: "لماذا هو آمن؟ إثبات التحقق",
+    inspector_anchor_proof: "دليل المرساة",
+    inspector_rule_id: "معرف القاعدة",
+    inspector_last_active: "آخر نشاط",
+    inspector_lock_detail: "تفاصيل القفل النشط",
+    inspector_ntfs_title: "حسابات قرص NTFS",
+    inspector_logical: "الحجم المنطقي",
+    inspector_physical: "الفعلي على القرص",
+    inspector_reclaimable: "المسترد الحقيقي",
+    inspector_hardlinks: "روابط صلبة مشتركة",
+    inspector_files: "عدد الملفات",
+    inspector_rebuild_cmd: "أمر إعادة البناء",
+    copy_btn: "نسخ",
+    copied_btn: "تم النسخ",
+    pin_keep_btn: "تثبيت / إبقاء",
+    unpin_keep_btn: "إلغاء التثبيت",
+    reparse_warning: "تم رصد نقطة إعادة توجيه — تم منع الحذف تلقائياً.",
+
+    mode_recycle_bin: "سلة المحذوفات الآمنة",
+    mode_fast_purge: "حذف متوازي سريع",
+    selected_count_label: "محدد",
+    dry_run_btn: "محاكاة جافة",
+    reclaim_btn: "استرداد المساحة",
+
+    modal_title: "محاكاة التنظيف الموقعة رقمياً",
+    modal_subtitle: "خطة تنظيف موثقة ببصمة SHA-256 قبل تنفيذ أي عملية حذف.",
+    modal_hash_label: "بصمة SHA-256 للخطة",
+    modal_items_label: "الأهداف المخططة",
+    modal_total_label: "الاسترداد المتوقع",
+    modal_mode_label: "وضع التنفيذ",
+    modal_checks_title: "ضمانات الأمان المفعلة",
+    modal_check_reparse: "حماية كاملة ضد وصلات NTFS والروابط الرمزية",
+    modal_check_blocklist: "قائمة حظر ثابتة للنظام والمصدر ومجلد .git",
+    modal_check_toctou: "قفل TOCTOU بمعرف الملف ووقت التعديل",
+    modal_cancel: "إلغاء",
+    modal_confirm_execute: "تأكيد وتنفيذ",
+
+    exec_running: "جاري تنفيذ خطة التنظيف الموثقة...",
+    receipt_title: "إيصال التنظيف",
+    receipt_succeeded: "نجح",
+    receipt_failed: "فشل",
+    receipt_delta: "الفرق الفعلي للمساحة الحرة",
+    receipt_path: "ملف الإيصال",
+    dismiss_btn: "إغلاق",
+};
+
+/// Returns the logical UTF-8 UI string for `egui 0.38` (`epaint` / `harfrust`),
+/// which performs native Arabic contextual shaping and BiDi ordering directly.
+///
+/// The standalone pure-Rust [`shape_arabic_logical`] and [`shape_arabic_visual`]
+/// helpers remain available for environments without HarfBuzz/HarfRust shaping
+/// and for unit tests.
+pub fn tr(_lang: Language, text: &str) -> String {
+    text.to_string()
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+struct Forms {
+    isolated: char,
+    final_form: char,
+    initial: Option<char>,
+    medial: Option<char>,
+}
+
+/// Maps base Arabic letters (`U+0621..U+064A`) to Unicode Presentation Forms-B.
+#[allow(dead_code)]
+fn arabic_forms(ch: char) -> Option<Forms> {
+    let f = match ch {
+        '\u{0621}' => Forms {
+            isolated: '\u{FE80}',
+            final_form: '\u{FE80}',
+            initial: None,
+            medial: None,
+        }, // ء
+        '\u{0622}' => Forms {
+            isolated: '\u{FE81}',
+            final_form: '\u{FE82}',
+            initial: None,
+            medial: None,
+        }, // آ
+        '\u{0623}' => Forms {
+            isolated: '\u{FE83}',
+            final_form: '\u{FE84}',
+            initial: None,
+            medial: None,
+        }, // أ
+        '\u{0624}' => Forms {
+            isolated: '\u{FE85}',
+            final_form: '\u{FE86}',
+            initial: None,
+            medial: None,
+        }, // ؤ
+        '\u{0625}' => Forms {
+            isolated: '\u{FE87}',
+            final_form: '\u{FE88}',
+            initial: None,
+            medial: None,
+        }, // إ
+        '\u{0626}' => Forms {
+            isolated: '\u{FE89}',
+            final_form: '\u{FE8A}',
+            initial: Some('\u{FE8B}'),
+            medial: Some('\u{FE8C}'),
+        }, // ئ
+        '\u{0627}' => Forms {
+            isolated: '\u{FE8D}',
+            final_form: '\u{FE8E}',
+            initial: None,
+            medial: None,
+        }, // ا
+        '\u{0628}' => Forms {
+            isolated: '\u{FE8F}',
+            final_form: '\u{FE90}',
+            initial: Some('\u{FE91}'),
+            medial: Some('\u{FE92}'),
+        }, // ب
+        '\u{0629}' => Forms {
+            isolated: '\u{FE93}',
+            final_form: '\u{FE94}',
+            initial: None,
+            medial: None,
+        }, // ة
+        '\u{062A}' => Forms {
+            isolated: '\u{FE95}',
+            final_form: '\u{FE96}',
+            initial: Some('\u{FE97}'),
+            medial: Some('\u{FE98}'),
+        }, // ت
+        '\u{062B}' => Forms {
+            isolated: '\u{FE99}',
+            final_form: '\u{FE9A}',
+            initial: Some('\u{FE9B}'),
+            medial: Some('\u{FE9C}'),
+        }, // ث
+        '\u{062C}' => Forms {
+            isolated: '\u{FE9D}',
+            final_form: '\u{FE9E}',
+            initial: Some('\u{FE9F}'),
+            medial: Some('\u{FEA0}'),
+        }, // ج
+        '\u{062D}' => Forms {
+            isolated: '\u{FEA1}',
+            final_form: '\u{FEA2}',
+            initial: Some('\u{FEA3}'),
+            medial: Some('\u{FEA4}'),
+        }, // ح
+        '\u{062E}' => Forms {
+            isolated: '\u{FEA5}',
+            final_form: '\u{FEA6}',
+            initial: Some('\u{FEA7}'),
+            medial: Some('\u{FEA8}'),
+        }, // خ
+        '\u{062F}' => Forms {
+            isolated: '\u{FEA9}',
+            final_form: '\u{FEAA}',
+            initial: None,
+            medial: None,
+        }, // د
+        '\u{0630}' => Forms {
+            isolated: '\u{FEAB}',
+            final_form: '\u{FEAC}',
+            initial: None,
+            medial: None,
+        }, // ذ
+        '\u{0631}' => Forms {
+            isolated: '\u{FEAD}',
+            final_form: '\u{FEAE}',
+            initial: None,
+            medial: None,
+        }, // ر
+        '\u{0632}' => Forms {
+            isolated: '\u{FEAF}',
+            final_form: '\u{FEB0}',
+            initial: None,
+            medial: None,
+        }, // ز
+        '\u{0633}' => Forms {
+            isolated: '\u{FEB1}',
+            final_form: '\u{FEB2}',
+            initial: Some('\u{FEB3}'),
+            medial: Some('\u{FEB4}'),
+        }, // س
+        '\u{0634}' => Forms {
+            isolated: '\u{FEB5}',
+            final_form: '\u{FEB6}',
+            initial: Some('\u{FEB7}'),
+            medial: Some('\u{FEB8}'),
+        }, // ش
+        '\u{0635}' => Forms {
+            isolated: '\u{FEB9}',
+            final_form: '\u{FEBA}',
+            initial: Some('\u{FEBB}'),
+            medial: Some('\u{FEBC}'),
+        }, // ص
+        '\u{0636}' => Forms {
+            isolated: '\u{FEBD}',
+            final_form: '\u{FEBE}',
+            initial: Some('\u{FEBF}'),
+            medial: Some('\u{FEC0}'),
+        }, // ض
+        '\u{0637}' => Forms {
+            isolated: '\u{FEC1}',
+            final_form: '\u{FEC2}',
+            initial: Some('\u{FEC3}'),
+            medial: Some('\u{FEC4}'),
+        }, // ط
+        '\u{0638}' => Forms {
+            isolated: '\u{FEC5}',
+            final_form: '\u{FEC6}',
+            initial: Some('\u{FEC7}'),
+            medial: Some('\u{FEC8}'),
+        }, // ظ
+        '\u{0639}' => Forms {
+            isolated: '\u{FEC9}',
+            final_form: '\u{FECA}',
+            initial: Some('\u{FECB}'),
+            medial: Some('\u{FECC}'),
+        }, // ع
+        '\u{063A}' => Forms {
+            isolated: '\u{FECD}',
+            final_form: '\u{FECE}',
+            initial: Some('\u{FECF}'),
+            medial: Some('\u{FED0}'),
+        }, // غ
+        '\u{0641}' => Forms {
+            isolated: '\u{FED1}',
+            final_form: '\u{FED2}',
+            initial: Some('\u{FED3}'),
+            medial: Some('\u{FED4}'),
+        }, // ف
+        '\u{0642}' => Forms {
+            isolated: '\u{FED5}',
+            final_form: '\u{FED6}',
+            initial: Some('\u{FED7}'),
+            medial: Some('\u{FED8}'),
+        }, // ق
+        '\u{0643}' => Forms {
+            isolated: '\u{FED9}',
+            final_form: '\u{FEDA}',
+            initial: Some('\u{FEDB}'),
+            medial: Some('\u{FEDC}'),
+        }, // ك
+        '\u{0644}' => Forms {
+            isolated: '\u{FEDD}',
+            final_form: '\u{FEDE}',
+            initial: Some('\u{FEDF}'),
+            medial: Some('\u{FEE0}'),
+        }, // ل
+        '\u{0645}' => Forms {
+            isolated: '\u{FEE1}',
+            final_form: '\u{FEE2}',
+            initial: Some('\u{FEE3}'),
+            medial: Some('\u{FEE4}'),
+        }, // م
+        '\u{0646}' => Forms {
+            isolated: '\u{FEE5}',
+            final_form: '\u{FEE6}',
+            initial: Some('\u{FEE7}'),
+            medial: Some('\u{FEE8}'),
+        }, // ن
+        '\u{0647}' => Forms {
+            isolated: '\u{FEE9}',
+            final_form: '\u{FEEA}',
+            initial: Some('\u{FEEB}'),
+            medial: Some('\u{FEEC}'),
+        }, // ه
+        '\u{0648}' => Forms {
+            isolated: '\u{FEED}',
+            final_form: '\u{FEEE}',
+            initial: None,
+            medial: None,
+        }, // و
+        '\u{0649}' => Forms {
+            isolated: '\u{FEEF}',
+            final_form: '\u{FEF0}',
+            initial: None,
+            medial: None,
+        }, // ى
+        '\u{064A}' => Forms {
+            isolated: '\u{FEF1}',
+            final_form: '\u{FEF2}',
+            initial: Some('\u{FEF3}'),
+            medial: Some('\u{FEF4}'),
+        }, // ي
+        _ => return None,
+    };
+    Some(f)
+}
+
+#[allow(dead_code)]
+fn is_arabic_diacritic(ch: char) -> bool {
+    matches!(ch, '\u{064B}'..='\u{065F}' | '\u{0670}')
+}
+
+#[allow(dead_code)]
+fn is_arabic_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0600}'..='\u{06FF}'
+            | '\u{0750}'..='\u{077F}'
+            | '\u{08A0}'..='\u{08FF}'
+            | '\u{FB50}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFF}'
+    )
+}
+
+#[allow(dead_code)]
+fn can_connect_next(ch: char) -> bool {
+    arabic_forms(ch).is_some_and(|f| f.initial.is_some())
+}
+
+#[allow(dead_code)]
+fn can_connect_prev(ch: char) -> bool {
+    arabic_forms(ch).is_some()
+}
+
+#[allow(dead_code)]
+fn lam_alef_ligature(alef: char, prev_connects: bool) -> Option<char> {
+    match alef {
+        '\u{0622}' => Some(if prev_connects {
+            '\u{FEF6}'
+        } else {
+            '\u{FEF5}'
+        }), // لآ
+        '\u{0623}' => Some(if prev_connects {
+            '\u{FEF8}'
+        } else {
+            '\u{FEF7}'
+        }), // لأ
+        '\u{0625}' => Some(if prev_connects {
+            '\u{FEFA}'
+        } else {
+            '\u{FEF9}'
+        }), // لإ
+        '\u{0627}' => Some(if prev_connects {
+            '\u{FEFC}'
+        } else {
+            '\u{FEFB}'
+        }), // لا
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+fn mirror_bracket(ch: char) -> char {
+    match ch {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        '<' => '>',
+        '>' => '<',
+        _ => ch,
+    }
+}
+
+/// Applies contextual Arabic shaping (Presentation Forms-B + Lam-Alef ligatures)
+/// without reversing direction. Useful for testing and pre-BiDi inspection.
+#[allow(dead_code)]
+pub fn shape_arabic_logical(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len() + 8);
+
+    // Track last non-diacritic character index so diacritics don't break joining.
+    let find_prev_letter = |idx: usize| -> Option<char> {
+        let mut j = idx;
+        while j > 0 {
+            j -= 1;
+            let c = chars[j];
+            if is_arabic_diacritic(c) {
+                continue;
+            }
+            return Some(c);
+        }
+        None
+    };
+    let find_next_letter = |idx: usize| -> Option<(usize, char)> {
+        let mut j = idx + 1;
+        while j < chars.len() {
+            let c = chars[j];
+            if is_arabic_diacritic(c) {
+                j += 1;
+                continue;
+            }
+            return Some((j, c));
+        }
+        None
+    };
+
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\u{0640}' {
+            // Tatweel stays as-is
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if let Some(forms) = arabic_forms(ch) {
+            let prev_connects = find_prev_letter(i).is_some_and(can_connect_next);
+
+            // Mandatory Lam-Alef ligatures
+            if ch == '\u{0644}' {
+                if let Some((next_idx, next_ch)) = find_next_letter(i) {
+                    if let Some(lig) = lam_alef_ligature(next_ch, prev_connects) {
+                        out.push(lig);
+                        i = next_idx + 1;
+                        continue;
+                    }
+                }
+            }
+
+            let next_connects = find_next_letter(i).is_some_and(|(_, nc)| can_connect_prev(nc));
+            let shaped = match (prev_connects, next_connects) {
+                (true, true) => forms.medial.unwrap_or(forms.final_form),
+                (true, false) => forms.final_form,
+                (false, true) => forms.initial.unwrap_or(forms.isolated),
+                (false, false) => forms.isolated,
+            };
+            out.push(shaped);
+        } else {
+            out.push(ch);
+        }
+        i += 1;
+    }
+
+    out
+}
+
+/// Checks whether a string contains any Arabic script characters.
+#[allow(dead_code)]
+pub fn contains_arabic(s: &str) -> bool {
+    s.chars().any(is_arabic_char)
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    Rtl,
+    Ltr,
+    Neutral,
+}
+
+#[allow(dead_code)]
+fn is_ltr_token_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric()
+        || matches!(
+            ch,
+            '_' | '-' | '.' | '/' | '\\' | ':' | '+' | '@' | '#' | '%' | '~'
+        )
+}
+
+/// Shapes Arabic text and reorders RTL/LTR runs into visual order for `egui`.
+///
+/// Embedded LTR technical tokens (`SHA-256`, `GiB`, `D:\Projects`, `target/`,
+/// `v1.0.0`, `AI`, numbers) stay in strict left-to-right reading order inside
+/// right-to-left Arabic sentences.
+#[allow(dead_code)]
+pub fn shape_arabic_visual(input: &str) -> String {
+    if input.is_empty() || !contains_arabic(input) {
+        return input.to_string();
+    }
+
+    // Handle multi-line strings line by line so line breaks never scramble paragraphs.
+    input
+        .split('\n')
+        .map(shape_single_line_visual)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[allow(dead_code)]
+fn shape_single_line_visual(line: &str) -> String {
+    if line.is_empty() || !contains_arabic(line) {
+        return line.to_string();
+    }
+
+    let shaped = shape_arabic_logical(line);
+    let chars: Vec<char> = shaped.chars().collect();
+
+    // Segment into typed runs: Rtl (Arabic + Presentation Forms), Ltr (ASCII/technical tokens), Neutral (spaces/punct).
+    let mut runs: Vec<(RunKind, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let kind = if is_arabic_char(ch) {
+            RunKind::Rtl
+        } else if ch.is_ascii_alphanumeric() {
+            RunKind::Ltr
+        } else {
+            RunKind::Neutral
+        };
+
+        let mut buf = String::new();
+        buf.push(ch);
+        i += 1;
+
+        match kind {
+            RunKind::Rtl => {
+                while i < chars.len() && (is_arabic_char(chars[i]) || is_arabic_diacritic(chars[i]))
+                {
+                    buf.push(chars[i]);
+                    i += 1;
+                }
+            }
+            RunKind::Ltr => {
+                while i < chars.len() {
+                    let next = chars[i];
+                    if is_ltr_token_char(next) {
+                        // Do not swallow trailing sentence punctuation like `.` or `:` followed by space/EOL/Arabic.
+                        if matches!(next, '.' | ':' | '-' | '/') {
+                            let after = chars.get(i + 1).copied();
+                            let continues_ltr = after.is_some_and(|a| {
+                                a.is_ascii_alphanumeric() || matches!(a, '\\' | '/' | '_' | '.')
+                            });
+                            let trailing_slash =
+                                next == '/' && after.is_none_or(|a| a.is_whitespace());
+                            if !continues_ltr && !trailing_slash {
+                                break;
+                            }
+                        }
+                        buf.push(next);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            RunKind::Neutral => {
+                while i < chars.len()
+                    && !is_arabic_char(chars[i])
+                    && !chars[i].is_ascii_alphanumeric()
+                {
+                    buf.push(chars[i]);
+                    i += 1;
+                }
+            }
+        }
+        runs.push((kind, buf));
+    }
+
+    // Reverse run order for RTL base direction; inside RTL runs reverse char order;
+    // mirror directional brackets inside Neutral runs; preserve LTR runs verbatim.
+    let mut out = String::with_capacity(shaped.len());
+    for (kind, text) in runs.into_iter().rev() {
+        match kind {
+            RunKind::Rtl => {
+                for c in text.chars().rev() {
+                    out.push(c);
+                }
+            }
+            RunKind::Ltr => {
+                out.push_str(&text);
+            }
+            RunKind::Neutral => {
+                for c in text.chars().rev() {
+                    out.push(mirror_bracket(c));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_empty_and_english_strings() {
+        assert_eq!(shape_arabic_visual(""), "");
+        assert_eq!(shape_arabic_logical(""), "");
+        assert_eq!(shape_arabic_visual("BuildReap v1.0.0"), "BuildReap v1.0.0");
+    }
+
+    #[test]
+    fn shapes_connected_presentation_forms_b() {
+        // "مرحبا" should map to connected Presentation Forms-B glyphs (U+FE70..U+FEFC)
+        let shaped = shape_arabic_logical("مرحبا");
+        assert!(shaped
+            .chars()
+            .all(|c| ('\u{FE70}'..='\u{FEFC}').contains(&c)));
+        // Initial meem = U+FEE3, Final ra = U+FEAE, Isolated haa = U+FEA3, Initial baa = U+FE91, Final alef = U+FE8E
+        let chars: Vec<char> = shaped.chars().collect();
+        assert_eq!(chars[0], '\u{FEE3}'); // مـ
+        assert_eq!(chars[1], '\u{FEAE}'); // ـر
+        assert_eq!(chars[2], '\u{FEA3}'); // حـ
+        assert_eq!(chars[3], '\u{FE92}'); // ـبـ
+        assert_eq!(chars[4], '\u{FE8E}'); // ـا
+    }
+
+    #[test]
+    fn shapes_mandatory_lam_alef_ligatures() {
+        assert_eq!(shape_arabic_logical("لا"), "\u{FEFB}");
+        assert_eq!(shape_arabic_logical("لأ"), "\u{FEF7}");
+        assert_eq!(shape_arabic_logical("لإ"), "\u{FEF9}");
+        assert_eq!(shape_arabic_logical("لآ"), "\u{FEF5}");
+        // Connected preceding letter (e.g. "بلا") -> connected Lam-Alef final form U+FEFC
+        let bala = shape_arabic_logical("بلا");
+        assert_eq!(bala.chars().nth(1), Some('\u{FEFC}'));
+    }
+
+    #[test]
+    fn preserves_embedded_ltr_tokens_in_visual_bidi() {
+        let mixed = "بصمة SHA-256 للخطة";
+        let visual = shape_arabic_visual(mixed);
+        assert!(visual.contains("SHA-256"));
+        assert!(!visual.contains("652-AHS"));
+
+        let path_mixed = "أضف مسار (مثال: D:\\Projects)";
+        let path_visual = shape_arabic_visual(path_mixed);
+        assert!(path_visual.contains("D:\\Projects"));
+    }
+
+    #[test]
+    fn shapes_all_arabic_table_strings_without_panic() {
+        for sample in [
+            AR.app_subtitle,
+            AR.kpi_reclaimable_safe,
+            AR.tab_ai_caches,
+            AR.modal_title,
+            AR.modal_subtitle,
+            AR.modal_check_blocklist,
+            AR.modal_check_toctou,
+            AR.add_root_hint,
+        ] {
+            let v = shape_arabic_visual(sample);
+            assert!(!v.is_empty());
+        }
+    }
+}

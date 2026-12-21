@@ -1,0 +1,468 @@
+use crate::blocklist::{normalize_for_comparison, validate_path_not_blocked, volume_root_for};
+use crate::keep_list::{atomic_write_file, is_path_pinned, load_keep_list};
+use crate::toctou_win32::{
+    capture_root_identity, fast_purge_entry, query_free_space, recycle_bin_entry,
+};
+use crate::{
+    portable_data_dir, CleanupMode, CleanupPlan, CleanupReceipt, DriveSpaceDelta, EngineError,
+    EntryResult, PlanEntry,
+};
+use buildreap_core::{CandidateItem, SafetyClass};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const PLAN_SCHEMA_VERSION: u32 = 1;
+
+/// Deterministic SHA-256 over `schema_version` and canonically path-sorted `entries`.
+pub fn compute_plan_sha256(entries: &[PlanEntry], schema_version: u32) -> String {
+    let mut sorted: Vec<&PlanEntry> = entries.iter().collect();
+    sorted.sort_by(|a, b| {
+        normalize_for_comparison(&a.path)
+            .cmp(&normalize_for_comparison(&b.path))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+
+    let mut hasher = Sha256::new();
+    hasher.update(schema_version.to_le_bytes());
+    if let Ok(json) = serde_json::to_vec(&sorted) {
+        hasher.update(&json);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+/// Build a cryptographically signed dry-run plan manifest from scanned candidates.
+pub fn build_dry_run_plan(
+    candidates: &[CandidateItem],
+    mode_hint: CleanupMode,
+    allow_review_first: bool,
+) -> Result<CleanupPlan, EngineError> {
+    let mut entries = Vec::with_capacity(candidates.len());
+
+    for c in candidates {
+        validate_path_not_blocked(&c.path)?;
+
+        if c.is_reparse_root {
+            return Err(EngineError::ReparseEscapeRejected {
+                path: c.path.clone(),
+                detail: "candidate root is a reparse point / symlink".to_string(),
+            });
+        }
+
+        match c.safety {
+            SafetyClass::LockedActive | SafetyClass::PinnedKeep => {
+                return Err(EngineError::LockedOrUnsafe {
+                    path: c.path.clone(),
+                    safety: c.safety,
+                    reason: c.safety_reason.clone(),
+                });
+            }
+            SafetyClass::ReviewFirst if !allow_review_first => {
+                return Err(EngineError::LockedOrUnsafe {
+                    path: c.path.clone(),
+                    safety: c.safety,
+                    reason: "ReviewFirst item rejected because allow_review_first is false"
+                        .to_string(),
+                });
+            }
+            _ => {}
+        }
+
+        let (root_mtime_nanos, root_file_id, is_reparse_point) = capture_root_identity(&c.path)?;
+        if is_reparse_point {
+            return Err(EngineError::ReparseEscapeRejected {
+                path: c.path.clone(),
+                detail: "candidate root has FILE_ATTRIBUTE_REPARSE_POINT set".to_string(),
+            });
+        }
+
+        entries.push(PlanEntry {
+            path: c.path.clone(),
+            project_root: c.project_root.clone(),
+            rule_id: c.rule_id.clone(),
+            anchor_proof: c.anchor_proof.clone(),
+            safety: c.safety,
+            expected_reclaimable_bytes: c.reclaimable_bytes,
+            expected_logical_bytes: c.logical_bytes,
+            file_count: c.file_count,
+            root_mtime_nanos,
+            root_file_id,
+            is_reparse_point,
+            rebuild_command: c.rebuild_command.clone(),
+        });
+    }
+
+    // Store entries in canonical sorted order for deterministic manifests and diffs
+    entries.sort_by(|a, b| {
+        normalize_for_comparison(&a.path)
+            .cmp(&normalize_for_comparison(&b.path))
+            .then_with(|| a.rule_id.cmp(&b.rule_id))
+    });
+
+    let total_expected_reclaimable_bytes = entries.iter().fold(0u64, |acc, e| {
+        acc.saturating_add(e.expected_reclaimable_bytes)
+    });
+    let plan_sha256 = compute_plan_sha256(&entries, PLAN_SCHEMA_VERSION);
+
+    Ok(CleanupPlan {
+        schema_version: PLAN_SCHEMA_VERSION,
+        created_at_utc: chrono::Utc::now().to_rfc3339(),
+        mode_hint,
+        total_expected_reclaimable_bytes,
+        entries,
+        plan_sha256,
+    })
+}
+
+/// Atomically persist a cleanup plan JSON manifest to disk.
+pub fn save_plan_to_file(plan: &CleanupPlan, out_path: &Path) -> Result<(), EngineError> {
+    let bytes = serde_json::to_vec_pretty(plan)
+        .map_err(|e| EngineError::ConfigError(format!("failed to serialize plan: {}", e)))?;
+    atomic_write_file(out_path, &bytes)
+}
+
+/// Load a cleanup plan JSON file and verify its SHA-256 integrity hash.
+pub fn load_and_verify_plan_file(plan_path: &Path) -> Result<CleanupPlan, EngineError> {
+    let bytes = fs::read(plan_path).map_err(|e| {
+        EngineError::IoError(format!(
+            "failed to read plan '{}': {}",
+            plan_path.display(),
+            e
+        ))
+    })?;
+    let plan: CleanupPlan = serde_json::from_slice(&bytes).map_err(|e| {
+        EngineError::ConfigError(format!(
+            "failed to parse plan '{}': {}",
+            plan_path.display(),
+            e
+        ))
+    })?;
+
+    let actual = compute_plan_sha256(&plan.entries, plan.schema_version);
+    if actual != plan.plan_sha256.to_ascii_lowercase() {
+        return Err(EngineError::InvalidPlanHash {
+            expected: plan.plan_sha256,
+            actual,
+        });
+    }
+
+    Ok(plan)
+}
+
+/// Verify cryptographic plan hash, blocklist safety, safety classes, reparse flags,
+/// and live `keep_list.json` pins (protecting folders pinned *after* plan creation).
+pub fn verify_plan_integrity(
+    plan: &CleanupPlan,
+    require_safe_stale_only: bool,
+    data_dir: Option<&Path>,
+) -> Result<(), EngineError> {
+    let actual = compute_plan_sha256(&plan.entries, plan.schema_version);
+    if actual != plan.plan_sha256.to_ascii_lowercase() {
+        return Err(EngineError::InvalidPlanHash {
+            expected: plan.plan_sha256.clone(),
+            actual,
+        });
+    }
+
+    let keep_list = load_keep_list(data_dir);
+
+    for entry in &plan.entries {
+        validate_path_not_blocked(&entry.path)?;
+
+        if entry.is_reparse_point {
+            return Err(EngineError::ReparseEscapeRejected {
+                path: entry.path.clone(),
+                detail: "plan entry is flagged as a reparse point".to_string(),
+            });
+        }
+
+        match entry.safety {
+            SafetyClass::LockedActive => {
+                return Err(EngineError::LockedOrUnsafe {
+                    path: entry.path.clone(),
+                    safety: SafetyClass::LockedActive,
+                    reason: "active/locked projects cannot be purged".to_string(),
+                });
+            }
+            SafetyClass::PinnedKeep => {
+                return Err(EngineError::LockedOrUnsafe {
+                    path: entry.path.clone(),
+                    safety: SafetyClass::PinnedKeep,
+                    reason: "pinned keep-list entries cannot be purged".to_string(),
+                });
+            }
+            SafetyClass::ReviewFirst if require_safe_stale_only => {
+                return Err(EngineError::LockedOrUnsafe {
+                    path: entry.path.clone(),
+                    safety: SafetyClass::ReviewFirst,
+                    reason: "ReviewFirst entry rejected when require_safe_stale_only is enabled"
+                        .to_string(),
+                });
+            }
+            _ => {}
+        }
+
+        if is_path_pinned(&entry.path, &keep_list) {
+            return Err(EngineError::LockedOrUnsafe {
+                path: entry.path.clone(),
+                safety: SafetyClass::PinnedKeep,
+                reason: "path is currently pinned in keep_list.json".to_string(),
+            });
+        }
+
+        if let Some(ref proj_root) = entry.project_root {
+            if is_path_pinned(proj_root, &keep_list) {
+                return Err(EngineError::LockedOrUnsafe {
+                    path: entry.path.clone(),
+                    safety: SafetyClass::PinnedKeep,
+                    reason: format!(
+                        "parent project root '{}' is currently pinned in keep_list.json",
+                        proj_root.display()
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn format_markdown_receipt(receipt: &CleanupReceipt) -> String {
+    let mut md = String::new();
+    md.push_str(&format!(
+        "# BuildReap Cleanup Receipt `{}`\n\n",
+        receipt.receipt_id
+    ));
+    md.push_str(&format!(
+        "- **Executed (UTC):** {}\n",
+        receipt.executed_at_utc
+    ));
+    md.push_str(&format!("- **Mode:** {:?}\n", receipt.mode));
+    md.push_str(&format!("- **Plan SHA-256:** `{}`\n", receipt.plan_sha256));
+    md.push_str(&format!(
+        "- **Succeeded / Failed:** {} / {}\n",
+        receipt.succeeded_count, receipt.failed_count
+    ));
+    md.push_str(&format!(
+        "- **Expected Reclaimable Bytes:** {}\n",
+        receipt.expected_reclaimable_bytes
+    ));
+    md.push_str(&format!(
+        "- **Actual Drive Free Delta (Bytes):** {}\n",
+        receipt.actual_drive_free_delta_bytes
+    ));
+    md.push_str(&format!("- **Duration (ms):** {}\n\n", receipt.duration_ms));
+
+    if !receipt.drive_deltas.is_empty() {
+        md.push_str("## Drive Space Deltas\n\n");
+        md.push_str("| Volume | Free Before | Free After | Delta |\n");
+        md.push_str("| --- | ---: | ---: | ---: |\n");
+        for d in &receipt.drive_deltas {
+            md.push_str(&format!(
+                "| `{}` | {} | {} | {} |\n",
+                d.root.display(),
+                d.free_before,
+                d.free_after,
+                d.delta
+            ));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## Entry Results\n\n");
+    md.push_str("| Status | Path | Files Removed | Bytes Estimate | Message |\n");
+    md.push_str("| --- | --- | ---: | ---: | --- |\n");
+    for r in &receipt.results {
+        let status = if r.succeeded {
+            "OK"
+        } else if r.skipped_or_rejected {
+            "REJECTED"
+        } else {
+            "FAILED"
+        };
+        let msg = r.message.replace('|', "\\|").replace('\n', " ");
+        md.push_str(&format!(
+            "| {} | `{}` | {} | {} | {} |\n",
+            status,
+            r.path.display(),
+            r.files_removed,
+            r.bytes_reclaimed_estimate,
+            msg
+        ));
+    }
+    md
+}
+
+fn write_receipts(receipt: &mut CleanupReceipt, data_dir: Option<&Path>) {
+    let base_dir = data_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(portable_data_dir)
+        .join("receipts");
+    let json_path = base_dir.join(format!("{}.json", receipt.receipt_id));
+    let md_path = base_dir.join(format!("{}.md", receipt.receipt_id));
+
+    if let Ok(json_bytes) = serde_json::to_vec_pretty(receipt) {
+        if atomic_write_file(&json_path, &json_bytes).is_ok() {
+            receipt.json_receipt_path = Some(json_path);
+        }
+    }
+    let md = format_markdown_receipt(receipt);
+    if atomic_write_file(&md_path, md.as_bytes()).is_ok() {
+        receipt.markdown_receipt_path = Some(md_path);
+    }
+}
+
+/// Execute a verified cleanup plan using either Windows Recycle Bin or handle-verified FastPurge,
+/// saving JSON + Markdown receipts in `<data_dir>/receipts/`.
+pub fn execute_cleanup_plan<F: Fn(usize, usize, &Path) + Send + Sync>(
+    plan: &CleanupPlan,
+    mode: CleanupMode,
+    require_safe_stale_only: bool,
+    data_dir: Option<&Path>,
+    on_progress: Option<&F>,
+) -> Result<CleanupReceipt, EngineError> {
+    verify_plan_integrity(plan, require_safe_stale_only, data_dir)?;
+
+    let start = Instant::now();
+    let total = plan.entries.len();
+
+    // Capture drive free space before execution per unique volume root
+    let mut drive_before: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
+    for entry in &plan.entries {
+        if let Some(root) = volume_root_for(&entry.path) {
+            let key = normalize_for_comparison(&root);
+            if let std::collections::btree_map::Entry::Vacant(vac) = drive_before.entry(key) {
+                if let Some(free) = query_free_space(&root) {
+                    vac.insert((root, free));
+                }
+            }
+        }
+    }
+
+    let mut results = Vec::with_capacity(total);
+    let mut succeeded_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut expected_reclaimable_bytes = 0u64;
+
+    for (idx, entry) in plan.entries.iter().enumerate() {
+        if let Some(cb) = on_progress {
+            cb(idx + 1, total, &entry.path);
+        }
+
+        expected_reclaimable_bytes =
+            expected_reclaimable_bytes.saturating_add(entry.expected_reclaimable_bytes);
+
+        // Live keep-list re-check right before deleting each entry
+        let live_keep = load_keep_list(data_dir);
+        if is_path_pinned(&entry.path, &live_keep)
+            || entry
+                .project_root
+                .as_deref()
+                .map(|p| is_path_pinned(p, &live_keep))
+                .unwrap_or(false)
+        {
+            failed_count += 1;
+            results.push(EntryResult {
+                path: entry.path.clone(),
+                succeeded: false,
+                skipped_or_rejected: true,
+                bytes_reclaimed_estimate: 0,
+                files_removed: 0,
+                message: "rejected: path was pinned in keep_list.json before execution".to_string(),
+            });
+            continue;
+        }
+
+        let exec_res = match mode {
+            CleanupMode::FastPurge => fast_purge_entry(entry),
+            CleanupMode::RecycleBin => recycle_bin_entry(entry),
+        };
+
+        match exec_res {
+            Ok((files_removed, stubs_unlinked)) => {
+                succeeded_count += 1;
+                let msg = if stubs_unlinked > 0 {
+                    format!(
+                        "{:?} succeeded (unlinked {} reparse stub(s) safely without following)",
+                        mode, stubs_unlinked
+                    )
+                } else {
+                    format!("{:?} succeeded", mode)
+                };
+                results.push(EntryResult {
+                    path: entry.path.clone(),
+                    succeeded: true,
+                    skipped_or_rejected: false,
+                    bytes_reclaimed_estimate: entry.expected_reclaimable_bytes,
+                    files_removed,
+                    message: msg,
+                });
+            }
+            Err(err) => {
+                failed_count += 1;
+                let skipped_or_rejected = matches!(
+                    err,
+                    EngineError::BlockedPath { .. }
+                        | EngineError::LockedOrUnsafe { .. }
+                        | EngineError::ToctouMismatch { .. }
+                        | EngineError::ReparseEscapeRejected { .. }
+                );
+                results.push(EntryResult {
+                    path: entry.path.clone(),
+                    succeeded: false,
+                    skipped_or_rejected,
+                    bytes_reclaimed_estimate: 0,
+                    files_removed: 0,
+                    message: err.to_string(),
+                });
+            }
+        }
+    }
+
+    // Measure drive free space deltas
+    let mut drive_deltas = Vec::with_capacity(drive_before.len());
+    let mut actual_drive_free_delta_bytes: i64 = 0;
+    for (_, (root, free_before)) in drive_before {
+        let free_after = query_free_space(&root).unwrap_or(free_before);
+        let delta = free_after as i128 - free_before as i128;
+        let delta_i64 = delta.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        actual_drive_free_delta_bytes = actual_drive_free_delta_bytes.saturating_add(delta_i64);
+        drive_deltas.push(DriveSpaceDelta {
+            root,
+            free_before,
+            free_after,
+            delta: delta_i64,
+        });
+    }
+
+    let now = chrono::Utc::now();
+    let short_hash: String = plan.plan_sha256.chars().take(8).collect();
+    let receipt_id = format!("receipt-{}-{}", now.format("%Y%m%dT%H%M%SZ"), short_hash);
+
+    let mut receipt = CleanupReceipt {
+        receipt_id,
+        executed_at_utc: now.to_rfc3339(),
+        mode,
+        plan_sha256: plan.plan_sha256.clone(),
+        succeeded_count,
+        failed_count,
+        expected_reclaimable_bytes,
+        actual_drive_free_delta_bytes,
+        drive_deltas,
+        duration_ms: start.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        results,
+        json_receipt_path: None,
+        markdown_receipt_path: None,
+    };
+
+    write_receipts(&mut receipt, data_dir);
+
+    Ok(receipt)
+}

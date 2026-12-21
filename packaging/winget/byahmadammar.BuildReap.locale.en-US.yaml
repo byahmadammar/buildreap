@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: byahmadammar.BuildReap
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: Ahmed Ammar
+PublisherUrl: https://github.com/byahmadammar
+PublisherSupportUrl: https://github.com/byahmadammar/buildreap/issues
+PackageName: BuildReap
+PackageUrl: https://github.com/byahmadammar/buildreap
+License: MIT
+LicenseUrl: https://github.com/byahmadammar/buildreap/blob/main/LICENSE
+ShortDescription: Safe, portable Rust developer artifact and AI model bloat reclaimer with GUI, TUI, CLI, and MCP server.
+Description: BuildReap reclaims stale Rust target/, node_modules, Python .venv, .NET, JVM, CMake, game engine, and local AI model caches (HuggingFace, Ollama, LM Studio) with anchor+marker verification, NTFS hardlink deduplication, active-project shielding, SHA-256 dry-run plans, TOCTOU file-ID locks, junction escape immunity, and a built-in MCP server for AI coding agents.
+Moniker: buildreap
+Tags:
+  - disk-cleanup
+  - rust
+  - developer-tools
+  - node-modules
+  - cargo
+  - ai-models
+  - ollama
+  - huggingface
+  - mcp
+  - tui
+  - portable
+ReleaseNotesUrl: https://github.com/byahmadammar/buildreap/releases/tag/v1.0.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
