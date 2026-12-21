@@ -4,7 +4,7 @@
     "homepage":  "https://github.com/byahmadammar/buildreap",
     "license":  "MIT",
     "url":  "https://github.com/byahmadammar/buildreap/releases/download/v1.0.0/BuildReap-v1.0.0-win-x64-Portable.zip",
-    "hash":  "ebc26e2e07e0501016a5bdefe7469a752f927f0dca93aeac5ecad5f9452d8609",
+    "hash":  "d997927a6e067e2b49c254fc37dd58e294c78fc42e98c6c8c296b965b1d5ab41",
     "extract_dir":  "BuildReap-v1.0.0-Portable",
     "bin":  "buildreap.exe",
     "shortcuts":  [
