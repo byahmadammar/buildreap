@@ -120,6 +120,7 @@ pub struct BuildReapApp {
 
     // Scan state
     scanning: bool,
+    rescan_pending: bool,
     scan_rx: Option<Receiver<ScanMsg>>,
     scan_progress: Option<ScanProgress>,
     scan_report: Option<ScanReport>,
@@ -183,6 +184,7 @@ impl BuildReapApp {
             add_root_input: String::new(),
             keep_list,
             scanning: false,
+            rescan_pending: false,
             scan_rx: None,
             scan_progress: None,
             scan_report: None,
@@ -320,6 +322,11 @@ impl BuildReapApp {
                 }
                 self.scan_report = Some(report);
                 self.refresh_drive_info();
+                if self.rescan_pending {
+                    self.rescan_pending = false;
+                    self.start_scan();
+                    ctx.request_repaint();
+                }
             } else {
                 ctx.request_repaint();
             }
@@ -472,11 +479,17 @@ impl BuildReapApp {
                 Ok(updated) => {
                     self.keep_list = updated;
                     self.selected_ids.remove(&item.id);
-                    self.status_notice = Some(format!("Unpinned: {}", target.display()));
-                    if let Some(report) = &mut self.scan_report {
-                        if let Some(row) = report.items.iter_mut().find(|i| i.id == item.id) {
-                            row.safety = SafetyClass::ReviewFirst;
-                        }
+                    // Fail-closed: NEVER blindly downgrade to ReviewFirst because
+                    // the item may be LockedActive. Keep it unselectable until the
+                    // fresh Active-Project Shield rescan re-classifies it.
+                    self.status_notice = Some(format!(
+                        "Unpinned (re-verifying locks): {}",
+                        target.display()
+                    ));
+                    if self.scanning {
+                        self.rescan_pending = true;
+                    } else {
+                        self.start_scan();
                     }
                 }
                 Err(e) => self.status_error = Some(e.to_string()),
@@ -802,11 +815,11 @@ impl BuildReapApp {
                                 );
                             }
                         });
-                        ui.label(
-                            RichText::new(self.t(s.app_subtitle))
-                                .size(11.5)
-                                .color(Palette::TEXT_MUTED),
-                        );
+                        ui.label(bidi_text(
+                            &self.t(s.app_subtitle),
+                            11.5,
+                            Palette::TEXT_MUTED,
+                        ));
                     });
 
                     ui.add_space(16.0);
@@ -827,11 +840,11 @@ impl BuildReapApp {
                                             .strong()
                                             .color(Palette::EMERALD_BRIGHT),
                                     );
-                                    ui.label(
-                                        RichText::new(self.t(s.reclaimed_session))
-                                            .size(11.0)
-                                            .color(Palette::TEXT_MUTED),
-                                    );
+                                    ui.label(bidi_text(
+                                        &self.t(s.reclaimed_session),
+                                        11.0,
+                                        Palette::TEXT_MUTED,
+                                    ));
                                 });
                             });
 
@@ -887,7 +900,7 @@ impl BuildReapApp {
 
                         // Add root input field
                         let input_width = (ui.available_width() - 12.0).clamp(160.0, 280.0);
-                        let add_hint = self.t(s.add_root_hint);
+                        let add_hint = bidi_text(&self.t(s.add_root_hint), 12.5, Palette::TEXT_DIM);
                         let input_resp = ui.add(
                             egui::TextEdit::singleline(&mut self.add_root_input)
                                 .hint_text(add_hint)
@@ -988,15 +1001,11 @@ impl BuildReapApp {
                     }
 
                     ui.add_space(12.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{} {}",
-                            selected_count,
-                            self.t(s.selected_count_label)
-                        ))
-                        .size(12.5)
-                        .color(Palette::TEXT_MUTED),
-                    );
+                    ui.label(bidi_text(
+                        &format!("{} {}", selected_count, self.t(s.selected_count_label)),
+                        12.5,
+                        Palette::TEXT_MUTED,
+                    ));
                     ui.label(RichText::new("•").color(Palette::TEXT_DIM));
                     ui.label(
                         RichText::new(format_bytes(selected_bytes))
@@ -1092,28 +1101,28 @@ impl BuildReapApp {
                 &mut cols[0],
                 &self.t(s.kpi_reclaimable_safe),
                 &format_bytes(safe_bytes),
-                &format!("{} items scanned", total_items),
+                &format!("{} {}", total_items, self.t(s.kpi_sub_items_scanned)),
                 Palette::EMERALD,
             );
             render_kpi_card(
                 &mut cols[1],
                 &self.t(s.kpi_total_physical),
                 &format_bytes(total_physical),
-                "NTFS physical size",
+                &self.t(s.kpi_sub_ntfs_physical),
                 Palette::SKY,
             );
             render_kpi_card(
                 &mut cols[2],
                 &self.t(s.kpi_selected_clean),
                 &format_bytes(selected_bytes),
-                &format!("{} selected", selected_count),
+                &format!("{} {}", selected_count, self.t(s.kpi_sub_selected)),
                 Palette::EMERALD_BRIGHT,
             );
             render_kpi_card(
                 &mut cols[3],
                 &self.t(s.kpi_shielded_active),
                 &shielded_count.to_string(),
-                "Pinned / locked protected",
+                &self.t(s.kpi_sub_shielded),
                 Palette::CRIMSON,
             );
         });
@@ -1168,14 +1177,12 @@ impl BuildReapApp {
                     for (tab, label, count) in tabs {
                         let active = self.active_tab == tab;
                         let btn_text = format!("{} ({})", self.t(label), count);
-                        let btn =
-                            egui::Button::new(RichText::new(btn_text).size(12.0).strong().color(
-                                if active {
-                                    Palette::EMERALD_BRIGHT
-                                } else {
-                                    Palette::TEXT_MUTED
-                                },
-                            ))
+                        let btn_color = if active {
+                            Palette::EMERALD_BRIGHT
+                        } else {
+                            Palette::TEXT_MUTED
+                        };
+                        let btn = egui::Button::new(bidi_text(&btn_text, 12.0, btn_color))
                             .fill(if active {
                                 Palette::EMERALD_SOFT
                             } else {
@@ -1281,7 +1288,7 @@ impl BuildReapApp {
 
                     ui.add_space(12.0);
                     let search_w = ui.available_width().clamp(180.0, 420.0);
-                    let search_hint = self.t(s.search_hint);
+                    let search_hint = bidi_text(&self.t(s.search_hint), 12.5, Palette::TEXT_DIM);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
                             .hint_text(search_hint)
@@ -1290,16 +1297,16 @@ impl BuildReapApp {
                     if let Some(report) = &self.scan_report {
                         if !self.scanning {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!(
+                                ui.label(bidi_text(
+                                    &format!(
                                         "{}: {} dirs • {} ms",
                                         self.t(s.scan_summary_done),
                                         report.dirs_visited,
                                         report.duration_ms
-                                    ))
-                                    .size(11.0)
-                                    .color(Palette::TEXT_DIM),
-                                );
+                                    ),
+                                    11.0,
+                                    Palette::TEXT_DIM,
+                                ));
                             });
                         }
                     }
@@ -1369,48 +1376,42 @@ impl BuildReapApp {
                 let free_after = free_now.saturating_add(reclaim_capped);
 
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  ({})",
-                            self.t(s.drive_space_title),
-                            drive_label
-                        ))
-                        .size(12.0)
-                        .strong()
-                        .color(Palette::TEXT),
-                    );
+                    ui.label(bidi_text(
+                        &format!("{}  ({})", self.t(s.drive_space_title), drive_label),
+                        12.0,
+                        Palette::TEXT,
+                    ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.drive_info.is_some() {
-                            ui.label(
-                                RichText::new(format!(
+                            ui.label(bidi_text(
+                                &format!(
                                     "{}: {}",
                                     self.t(s.drive_free_after),
                                     format_bytes(free_after)
-                                ))
-                                .size(11.5)
-                                .strong()
-                                .color(Palette::EMERALD_BRIGHT),
-                            );
+                                ),
+                                11.5,
+                                Palette::EMERALD_BRIGHT,
+                            ));
                             ui.label(RichText::new("→").color(Palette::TEXT_DIM));
-                            ui.label(
-                                RichText::new(format!(
+                            ui.label(bidi_text(
+                                &format!(
                                     "{}: {}",
                                     self.t(s.drive_free_now),
                                     format_bytes(free_now)
-                                ))
-                                .size(11.5)
-                                .color(Palette::TEXT_MUTED),
-                            );
+                                ),
+                                11.5,
+                                Palette::TEXT_MUTED,
+                            ));
                             ui.label(RichText::new("•").color(Palette::TEXT_DIM));
-                            ui.label(
-                                RichText::new(format!(
+                            ui.label(bidi_text(
+                                &format!(
                                     "+{} {}",
                                     format_bytes(reclaim_capped),
                                     self.t(s.drive_reclaim_proj)
-                                ))
-                                .size(11.5)
-                                .color(Palette::EMERALD),
-                            );
+                                ),
+                                11.5,
+                                Palette::EMERALD,
+                            ));
                         } else {
                             ui.label(
                                 RichText::new("Drive telemetry pending")
@@ -1879,11 +1880,11 @@ impl BuildReapApp {
                                             |ui| {
                                                 ui.set_min_width(col_age);
                                                 ui.set_max_width(col_age);
-                                                ui.label(
-                                                    RichText::new(age_text)
-                                                        .size(11.5)
-                                                        .color(Palette::TEXT_MUTED),
-                                                );
+                                                ui.label(bidi_text(
+                                                    &age_text,
+                                                    11.5,
+                                                    Palette::TEXT_MUTED,
+                                                ));
                                             },
                                         );
 
@@ -2012,11 +2013,11 @@ impl BuildReapApp {
 
                 let Some(item) = inspected else {
                     theme::sub_card_frame().show(ui, |ui| {
-                        ui.label(
-                            RichText::new(self.t(s.inspector_empty))
-                                .size(12.0)
-                                .color(Palette::TEXT_MUTED),
-                        );
+                        ui.label(bidi_text(
+                            &self.t(s.inspector_empty),
+                            12.0,
+                            Palette::TEXT_MUTED,
+                        ));
                     });
                     return;
                 };
@@ -2134,12 +2135,11 @@ impl BuildReapApp {
 
                         // NTFS Disk Accounting
                         theme::sub_card_frame().show(ui, |ui| {
-                            ui.label(
-                                RichText::new(self.t(s.inspector_ntfs_title))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(Palette::TEXT),
-                            );
+                            ui.label(bidi_text(
+                                &self.t(s.inspector_ntfs_title),
+                                11.5,
+                                Palette::TEXT,
+                            ));
                             ui.add_space(4.0);
                             inspector_kv(
                                 ui,
@@ -2292,17 +2292,12 @@ impl BuildReapApp {
             ui.horizontal(|ui| {
                 draw_brand_logo(ui, 30.0);
                 ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(self.t(s.modal_title))
-                            .size(16.5)
-                            .strong()
-                            .color(Palette::TEXT),
-                    );
-                    ui.label(
-                        RichText::new(self.t(s.modal_subtitle))
-                            .size(11.5)
-                            .color(Palette::TEXT_MUTED),
-                    );
+                    ui.label(bidi_text(&self.t(s.modal_title), 16.5, Palette::TEXT));
+                    ui.label(bidi_text(
+                        &self.t(s.modal_subtitle),
+                        11.5,
+                        Palette::TEXT_MUTED,
+                    ));
                 });
             });
 
@@ -2311,12 +2306,11 @@ impl BuildReapApp {
             // Cryptographic SHA-256 Plan Hash box
             theme::sub_card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(self.t(s.modal_hash_label))
-                            .size(11.0)
-                            .strong()
-                            .color(Palette::EMERALD_BRIGHT),
-                    );
+                    ui.label(bidi_text(
+                        &self.t(s.modal_hash_label),
+                        11.0,
+                        Palette::EMERALD_BRIGHT,
+                    ));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let copied = self.is_copied("plan_hash");
                         if ui
@@ -2353,21 +2347,21 @@ impl BuildReapApp {
                     &mut cols[0],
                     &self.t(s.modal_items_label),
                     &plan.entries.len().to_string(),
-                    "verified entries",
+                    &self.t(s.modal_sub_verified),
                     Palette::SKY,
                 );
                 render_kpi_card(
                     &mut cols[1],
                     &self.t(s.modal_total_label),
                     &format_bytes(plan.total_expected_reclaimable_bytes),
-                    "true physical bytes",
+                    &self.t(s.modal_sub_physical),
                     Palette::EMERALD,
                 );
                 render_kpi_card(
                     &mut cols[2],
                     &self.t(s.modal_mode_label),
                     &mode_text,
-                    "re-verified before delete",
+                    &self.t(s.modal_sub_reverified),
                     if self.cleanup_mode == CleanupMode::RecycleBin {
                         Palette::EMERALD_BRIGHT
                     } else {
@@ -2441,13 +2435,10 @@ impl BuildReapApp {
                     s.modal_check_toctou,
                 ] {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("✓")
-                                .size(12.0)
-                                .strong()
-                                .color(Palette::EMERALD_BRIGHT),
-                        );
-                        ui.label(RichText::new(self.t(check)).size(11.5).color(Palette::TEXT));
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
+                        draw_check_icon(ui.painter(), icon_rect.center(), Palette::EMERALD_BRIGHT);
+                        ui.label(bidi_text(&self.t(check), 11.5, Palette::TEXT));
                     });
                 }
             });
@@ -2577,6 +2568,19 @@ fn draw_lock_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
     );
 }
 
+fn draw_check_icon(painter: &egui::Painter, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.9, color);
+    let p1 = Pos2::new(center.x - 4.5, center.y + 0.2);
+    let p2 = Pos2::new(center.x - 1.2, center.y + 3.6);
+    let p3 = Pos2::new(center.x + 4.8, center.y - 3.4);
+    painter.line_segment([p1, p2], stroke);
+    painter.line_segment([p2, p3], stroke);
+}
+
+fn bidi_text(text: &str, size: f32, color: Color32) -> egui::text::LayoutJob {
+    i18n::bidi_layout_job(text, FontId::proportional(size), color)
+}
+
 fn render_pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, border: Color32) {
     egui::Frame::new()
         .fill(bg)
@@ -2584,7 +2588,7 @@ fn render_pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, border: Color3
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.5).strong().color(fg));
+            ui.label(bidi_text(text, 10.5, fg));
         });
 }
 
@@ -2593,16 +2597,11 @@ fn render_kpi_card(ui: &mut Ui, title: &str, value: &str, sub: &str, accent: Col
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(title).size(11.0).color(Palette::TEXT_MUTED));
+            ui.label(bidi_text(title, 11.0, Palette::TEXT_MUTED));
             ui.add_space(2.0);
-            ui.label(
-                RichText::new(value)
-                    .size(20.0)
-                    .strong()
-                    .color(Palette::TEXT),
-            );
+            ui.label(bidi_text(value, 20.0, Palette::TEXT));
             ui.add_space(1.0);
-            ui.label(RichText::new(sub).size(10.5).color(Palette::TEXT_DIM));
+            ui.label(bidi_text(sub, 10.5, Palette::TEXT_DIM));
         })
         .response;
 
@@ -2617,7 +2616,7 @@ fn render_kpi_card(ui: &mut Ui, title: &str, value: &str, sub: &str, accent: Col
 
 fn inspector_kv(ui: &mut Ui, key: &str, val: &str, val_color: Color32) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(key).size(11.0).color(Palette::TEXT_DIM));
+        ui.label(bidi_text(key, 11.0, Palette::TEXT_DIM));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 RichText::new(truncate_str(val, 36))

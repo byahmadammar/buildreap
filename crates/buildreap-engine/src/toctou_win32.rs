@@ -81,6 +81,12 @@ fn extract_anchor_tokens(proof: &str) -> Vec<String> {
             && !part.eq_ignore_ascii_case(".rustc_info.json")
         {
             tokens.push(part.to_string());
+        } else {
+            // Preserve recognized subpath anchors (e.g., Unity ProjectSettings/ProjectVersion.txt)
+            let norm_sub = part.replace('\\', "/");
+            if norm_sub.eq_ignore_ascii_case("projectsettings/projectversion.txt") {
+                tokens.push(norm_sub);
+            }
         }
     }
     tokens
@@ -164,6 +170,17 @@ pub fn verify_anchor_still_present(entry: &PlanEntry) -> Result<(), EngineError>
             }
         } else {
             let candidate = project_root.join(token);
+            if candidate.parent().is_some_and(|p| {
+                p != project_root.as_path() && matches!(capture_root_identity(p), Ok((_, _, true)))
+            }) {
+                return Err(EngineError::ReparseEscapeRejected {
+                    path: entry.path.clone(),
+                    detail: format!(
+                        "anchor parent of '{}' is a symlink/reparse point",
+                        candidate.display()
+                    ),
+                });
+            }
             if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
                 if meta.file_type().is_symlink() {
                     return Err(EngineError::ReparseEscapeRejected {
@@ -731,6 +748,14 @@ mod win {
 
                 let has_next = unsafe { FindNextFileW(find_handle, &mut data) };
                 if has_next == 0 {
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_NO_MORE_FILES {
+                        return Err(EngineError::IoError(format!(
+                            "FindNextFileW failed while scanning reparse points in '{}' (Win32 error {})",
+                            dir.display(),
+                            err
+                        )));
+                    }
                     break;
                 }
             }
@@ -868,6 +893,14 @@ mod win {
                     }
 
                     if unsafe { FindNextFileW(find_handle, &mut data) } == 0 {
+                        let err = unsafe { GetLastError() };
+                        if err != ERROR_NO_MORE_FILES && first_error.is_none() {
+                            first_error = Some(EngineError::IoError(format!(
+                                "FindNextFileW failed for '{}' (Win32 error {})",
+                                dir.display(),
+                                err
+                            )));
+                        }
                         break;
                     }
                 }
@@ -959,6 +992,10 @@ mod win {
         } else {
             0
         };
+
+        // TOCTOU defense-in-depth: re-verify ancestor chain and root identity right before SHFileOperationW
+        verify_ancestor_chain_no_escape(&entry.path, entry.project_root.as_deref())?;
+        verify_root_identity_matches(entry)?;
 
         // SHFileOperationW expects a standard Windows path (no \\?\ prefix) double-NUL terminated
         let display_path =

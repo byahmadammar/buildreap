@@ -43,23 +43,57 @@ pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), EngineE
         ))
     })?;
 
-    // On Windows, fs::rename fails if destination exists; remove existing destination safely
-    // only after our temp file is fully written and closed.
+    // On Windows, use MoveFileExW with MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    // for truly atomic replacement without deleting `dest` first.
     #[cfg(windows)]
     {
-        if dest.exists() {
-            let _ = fs::remove_file(dest);
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::GetLastError;
+        use windows_sys::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+
+        let tmp_wide: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dest_wide: Vec<u16> = dest
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let ok = unsafe {
+            MoveFileExW(
+                tmp_wide.as_ptr(),
+                dest_wide.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            let _ = fs::remove_file(&tmp_path);
+            return Err(EngineError::IoError(format!(
+                "failed to replace '{}' atomically (MoveFileExW error {})",
+                dest.display(),
+                err
+            )));
         }
+        Ok(())
     }
 
-    fs::rename(&tmp_path, dest).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        EngineError::IoError(format!(
-            "failed to replace '{}' atomically: {}",
-            dest.display(),
-            e
-        ))
-    })
+    #[cfg(not(windows))]
+    {
+        fs::rename(&tmp_path, dest).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            EngineError::IoError(format!(
+                "failed to replace '{}' atomically: {}",
+                dest.display(),
+                e
+            ))
+        })
+    }
 }
 
 /// Backup a corrupt keep_list.json file to `keep_list.json.corrupt.bak` without panicking.

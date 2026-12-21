@@ -255,6 +255,13 @@ mod tests {
             r"C:\Users\example\AppData\Local\SomeApp",
             r"C:\Users\example\AppData\Local\Temp",
             r"C:\Users\example\AppData\Local\SomeApp\Settings",
+            r"C:\Users\example\AppData\Roaming\SomeApp\Settings",
+            r"C:\Users\example\AppData\LocalLow\SomeApp\Saves",
+            r"C:\DevWorkspace\repo\.git.",
+            r"C:\DevWorkspace\repo\Cargo.lock ",
+            r"C:\DevWorkspace\repo\target:stream",
+            r"C:\DevWorkspace\repo\target.",
+            r"C:\DevWorkspace\repo\target ",
             r"C:\Users\example\.ssh\id_rsa",
             r"relative\target",
             r"C:relative\target",
@@ -317,6 +324,8 @@ mod tests {
             r"C:\Users\example\AppData\Local\uv\cache",
             r"C:\Users\example\AppData\Local\pip\Cache",
             r"C:\Users\example\AppData\Local\npm-cache\_cacache",
+            r"C:\Users\example\AppData\Roaming\npm\node_modules",
+            r"\\?\Unc\server\share\proj\target",
             r"C:\DevWorkspace\my-app\dist",
         ];
 

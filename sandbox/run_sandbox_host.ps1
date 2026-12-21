@@ -156,10 +156,22 @@ finally {
     }
 }
 
-# Validate DONE.json and PNG screenshot dimensions + pixel variance.
+# Validate DONE.json and stamp tested_head (host git commit verified by this Sandbox run).
 $Done = Get-Content $DonePath -Raw | ConvertFrom-Json
 if ($Done.all_passed -ne $true) {
     throw "Sandbox verification reported failures. Inspect $DonePath"
+}
+$TestedHead = (git -C $RepoRoot rev-parse HEAD 2>$null | Out-String).Trim()
+if (-not [string]::IsNullOrWhiteSpace($TestedHead)) {
+    if ($Done.PSObject.Properties.Name -contains 'tested_head') {
+        $Done.tested_head = $TestedHead
+    }
+    else {
+        $Done | Add-Member -NotePropertyName 'tested_head' -NotePropertyValue $TestedHead
+    }
+    $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($DonePath, ($Done | ConvertTo-Json -Depth 6), $Utf8NoBom)
+    Write-Host "[sandbox-host] Stamped tested_head=$TestedHead in DONE.json"
 }
 
 Add-Type -AssemblyName System.Drawing

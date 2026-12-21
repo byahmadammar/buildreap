@@ -201,10 +201,21 @@ pub fn system_time_to_epoch(time: Option<std::time::SystemTime>) -> i64 {
 #[cfg(windows)]
 fn to_wide_null(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    let raw = path.to_string_lossy();
+    let needs_extended = raw.len() >= 240 && !raw.starts_with(r"\\?\");
+    if needs_extended && path.is_absolute() {
+        let extended = if let Some(unc) = raw.strip_prefix(r"\\") {
+            format!(r"\\?\UNC\{}", unc)
+        } else {
+            format!(r"\\?\{}", raw)
+        };
+        extended.encode_utf16().chain(std::iter::once(0)).collect()
+    } else {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
 }
 
 #[cfg(windows)]

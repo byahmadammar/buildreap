@@ -1,4 +1,4 @@
-﻿{
+{
     "version":  "1.0.0",
     "description":  "Portable Rust developer artifact, cache, and AI model bloat reclaimer with SHA-256 dry-run plans, TOCTOU immunity, NTFS hardlink accounting, GPU GUI, TUI, and MCP server.",
     "homepage":  "https://github.com/byahmadammar/buildreap",

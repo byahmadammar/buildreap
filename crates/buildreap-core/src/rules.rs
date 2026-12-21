@@ -1,7 +1,7 @@
 use crate::model::{ArtifactCategory, RuleDescriptor};
 use std::path::Path;
 
-/// 64 verified artifact, global package cache, and AI model cache rules.
+/// 74 verified artifact, global package cache, and AI model cache rules.
 ///
 /// Every `ProjectArtifact` rule requires BOTH a sibling/parent anchor manifest
 /// AND at least one internal tool signature marker before matching, preventing
@@ -906,11 +906,16 @@ pub fn name_eq_ci(a: &str, b: &str) -> bool {
 }
 
 /// Match a filename against an exact name or simple glob pattern (`prefix*`, `*suffix`).
+/// UTF-8 safe: never slices strings at invalid byte boundaries on multi-byte filenames.
 pub fn pattern_matches_ci(name: &str, pattern: &str) -> bool {
     if let Some(suffix) = pattern.strip_prefix('*') {
-        name.len() >= suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        name.len()
+            .checked_sub(suffix.len())
+            .and_then(|start| name.get(start..))
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
     } else if let Some(prefix) = pattern.strip_suffix('*') {
-        name.len() >= prefix.len() && name[..prefix.len()].eq_ignore_ascii_case(prefix)
+        name.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
     } else {
         name.eq_ignore_ascii_case(pattern)
     }

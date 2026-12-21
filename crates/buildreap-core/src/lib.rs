@@ -453,4 +453,75 @@ mod tests {
         assert!(report_missing.items.is_empty());
         assert!(!report_missing.warnings.is_empty());
     }
+
+    #[test]
+    fn utf8_arabic_filenames_never_panic() {
+        // Multi-byte UTF-8 boundary regression test for `pattern_matches_ci` & GGUF matching.
+        assert!(!rules::pattern_matches_ci("ملف.txt", "*.csproj"));
+        assert!(rules::pattern_matches_ci("مشروع.csproj", "*.csproj"));
+        assert!(rules::pattern_matches_ci("نموذج--arabic", "نموذج*"));
+        assert!(!rules::pattern_matches_ci("م", "models--*"));
+
+        let tmp = tempdir().unwrap();
+        let arabic_dir = tmp.path().join("مشروع_عربي");
+        fs::create_dir_all(&arabic_dir).unwrap();
+        // 3 Arabic chars (6 bytes) + ".txt" (4 bytes) -> naive byte slice `len - 5` panics!
+        fs::write(arabic_dir.join("ملف.txt"), b"hello").unwrap();
+        fs::write(arabic_dir.join("أ.txt"), b"x").unwrap();
+        let gguf_dir = arabic_dir.join("نموذج");
+        fs::create_dir_all(&gguf_dir).unwrap();
+        fs::write(gguf_dir.join("نموذج.gguf"), vec![1u8; 64]).unwrap();
+
+        let opts = ScanOptions {
+            roots: vec![tmp.path().to_path_buf()],
+            min_age_secs: 0,
+            include_ai_caches: true,
+            include_global_caches: true,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(6),
+        };
+        let report = scan(&opts);
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].ecosystem, "Local GGUF");
+        assert_eq!(report.items[0].safety, SafetyClass::ReviewFirst);
+    }
+
+    #[test]
+    fn standalone_gguf_is_review_first_while_lm_studio_is_safe_stale() {
+        let tmp = tempdir().unwrap();
+
+        let custom_dir = tmp.path().join("my_weights");
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::write(custom_dir.join("custom-finetune.gguf"), vec![1u8; 1024]).unwrap();
+
+        let lms_dir = tmp
+            .path()
+            .join("lm-studio")
+            .join("models")
+            .join("org")
+            .join("model-GGUF");
+        fs::create_dir_all(&lms_dir).unwrap();
+        fs::write(lms_dir.join("model.gguf"), vec![2u8; 1024]).unwrap();
+
+        let opts = ScanOptions {
+            roots: vec![tmp.path().to_path_buf()],
+            min_age_secs: 0,
+            include_ai_caches: true,
+            include_global_caches: false,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(8),
+        };
+        let report = scan(&opts);
+        assert_eq!(report.items.len(), 2, "got items: {:?}", report.items);
+
+        let custom = report.items.iter().find(|i| i.path == custom_dir).unwrap();
+        assert_eq!(custom.safety, SafetyClass::ReviewFirst);
+        assert_eq!(custom.ecosystem, "Local GGUF");
+
+        let lms = report.items.iter().find(|i| i.path == lms_dir).unwrap();
+        assert_eq!(lms.safety, SafetyClass::SafeStale);
+        assert_eq!(lms.ecosystem, "LM Studio");
+    }
 }

@@ -48,13 +48,26 @@ foreach ($pkg in ($Meta.packages | Sort-Object name, version)) {
     $repo = if ($null -ne $pkg.repository) { [string]$pkg.repository } else { '' }
     $LicenseLines += "- $($pkg.name) v$($pkg.version) | $lic | $repo"
 }
-$LicenseLines | Set-Content -Path (Join-Path $PortableDir 'THIRD_PARTY_LICENSES.txt') -Encoding UTF8
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$LicenseText = ($LicenseLines -join "`n") + "`n"
+[System.IO.File]::WriteAllText((Join-Path $PortableDir 'THIRD_PARTY_LICENSES.txt'), $LicenseText, $Utf8NoBom)
 
 # Compute SHA-256 of buildreap.exe and write BUILD_MANIFEST.json.
 $ExeSha256 = (Get-FileHash -Path (Join-Path $PortableDir 'buildreap.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
 $ExeBytes = (Get-Item (Join-Path $PortableDir 'buildreap.exe')).Length
 $BuildTimingPath = Join-Path $RepoRoot 'target\release_meta\build_timing.json'
 $BuildTiming = if (Test-Path $BuildTimingPath) { Get-Content $BuildTimingPath -Raw | ConvertFrom-Json } else { $null }
+$DoneJsonPath = Join-Path $RepoRoot 'sandbox_results\DONE.json'
+$TestedHead = $null
+if (Test-Path $DoneJsonPath) {
+    $DoneObj = Get-Content $DoneJsonPath -Raw | ConvertFrom-Json
+    if ($DoneObj.PSObject.Properties.Name -contains 'tested_head' -and -not [string]::IsNullOrWhiteSpace($DoneObj.tested_head)) {
+        $TestedHead = [string]$DoneObj.tested_head
+    }
+}
+if ([string]::IsNullOrWhiteSpace($TestedHead)) {
+    $TestedHead = (git -C $RepoRoot rev-parse HEAD 2>$null | Out-String).Trim()
+}
 
 $Manifest = [PSCustomObject]@{
     product = 'BuildReap'
@@ -62,6 +75,7 @@ $Manifest = [PSCustomObject]@{
     target = 'x86_64-pc-windows-msvc'
     static_crt = $true
     built_at_utc = (Get-Date).ToUniversalTime().ToString('o')
+    tested_head = $TestedHead
     executable = 'buildreap.exe'
     executable_bytes = $ExeBytes
     executable_sha256 = $ExeSha256
@@ -69,7 +83,7 @@ $Manifest = [PSCustomObject]@{
     telemetry = $false
     network_access = $false
 }
-$Manifest | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $PortableDir 'BUILD_MANIFEST.json') -Encoding UTF8
+[System.IO.File]::WriteAllText((Join-Path $PortableDir 'BUILD_MANIFEST.json'), ($Manifest | ConvertTo-Json -Depth 4), $Utf8NoBom)
 
 # Zip portable package and emit .sha256 sidecar.
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
@@ -81,21 +95,22 @@ Write-Host "[package] ZIP: $ZipPath"
 Write-Host "[package] ZIP SHA-256: $ZipSha256"
 Write-Host "[package] EXE SHA-256: $ExeSha256"
 
-# Stamp SHA-256 into Scoop and Winget manifests.
+# Stamp SHA-256 into Scoop and Winget manifests (UTF-8 without BOM).
 $ScoopPath = Join-Path $RepoRoot 'packaging\buildreap.json'
 if (Test-Path $ScoopPath) {
     $Scoop = Get-Content $ScoopPath -Raw | ConvertFrom-Json
     $Scoop.hash = $ZipSha256
-    $Scoop | ConvertTo-Json -Depth 8 | Set-Content -Path $ScoopPath -Encoding UTF8
-    Write-Host "[package] Updated Scoop manifest hash."
+    $ScoopJson = ($Scoop | ConvertTo-Json -Depth 8) + "`n"
+    [System.IO.File]::WriteAllText($ScoopPath, $ScoopJson, $Utf8NoBom)
+    Write-Host "[package] Updated Scoop manifest hash (UTF-8 no BOM)."
 }
 
 $WingetInstaller = Join-Path $RepoRoot 'packaging\winget\byahmadammar.BuildReap.installer.yaml'
 if (Test-Path $WingetInstaller) {
     $WingetRaw = Get-Content $WingetInstaller -Raw
     $WingetUpdated = [regex]::Replace($WingetRaw, '(?m)^(    InstallerSha256:\s*)[0-9A-Fa-f]{64}\s*$', "`${1}$($ZipSha256.ToUpperInvariant())")
-    Set-Content -Path $WingetInstaller -Value $WingetUpdated -Encoding UTF8 -NoNewline
-    Write-Host "[package] Updated Winget installer manifest SHA-256."
+    [System.IO.File]::WriteAllText($WingetInstaller, $WingetUpdated, $Utf8NoBom)
+    Write-Host "[package] Updated Winget installer manifest SHA-256 (UTF-8 no BOM)."
 }
 
 # ASCII + UTF-16LE PII byte scan across git working tree AND staged portable dir.

@@ -68,7 +68,10 @@ pub fn try_match_ai_or_global_cache(
         }
     }
 
-    // 3. LM Studio / standalone GGUF model directory (contains direct `.gguf` file(s))
+    // 3. LM Studio / standalone GGUF model directory (contains direct `.gguf` file(s)).
+    // Require an LM Studio ancestor (`lm-studio`, `lmstudio`, `.lmstudio`) to allow
+    // `SafeStale`; standalone `.gguf` dirs elsewhere are always downgraded to `ReviewFirst`
+    // so custom local weights can never be auto-selected or MCP-deleted.
     if dir_contains_direct_gguf(dir) {
         if !opts.include_ai_caches {
             return Some(None);
@@ -83,19 +86,45 @@ pub fn try_match_ai_or_global_cache(
         } else {
             dir_name.to_string()
         };
-        let proof = format!("LM Studio GGUF model ({})", first_name);
-        return Some(build_cache_item(
+        let anchored = is_lm_studio_anchored(dir);
+        let (ecosystem, proof, rebuild) = if anchored {
+            (
+                "LM Studio",
+                format!("LM Studio GGUF model ({})", first_name),
+                "Re-download model in LM Studio".to_string(),
+            )
+        } else {
+            (
+                "Local GGUF",
+                format!(
+                    "Un-anchored local GGUF file ({}) outside LM Studio cache",
+                    first_name
+                ),
+                "Verify backup before deleting custom local GGUF weights".to_string(),
+            )
+        };
+        let mut item = build_cache_item(
             dir,
             "ai-lm-studio-gguf",
-            "LM Studio",
+            ecosystem,
             label,
             ArtifactCategory::AiModelCache,
             proof,
-            "Re-download model in LM Studio".to_string(),
+            rebuild,
             now_secs,
             proc_snapshot,
             opts,
-        ));
+        );
+        if let Some(cand) = item
+            .as_mut()
+            .filter(|c| !anchored && c.safety == crate::model::SafetyClass::SafeStale)
+        {
+            cand.safety = crate::model::SafetyClass::ReviewFirst;
+            cand.safety_reason =
+                "Standalone .gguf directory outside LM Studio cache; review manually before deleting"
+                    .to_string();
+        }
+        return Some(item);
     }
 
     // 4. PyTorch / Whisper / Sentence-Transformers caches
@@ -406,6 +435,21 @@ fn hf_proof(dir: &Path) -> String {
     }
 }
 
+fn has_gguf_ext(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("gguf"))
+}
+
+fn is_lm_studio_anchored(dir: &Path) -> bool {
+    dir.ancestors().any(|anc| {
+        anc.file_name().and_then(|n| n.to_str()).is_some_and(|seg| {
+            seg.eq_ignore_ascii_case("lm-studio")
+                || seg.eq_ignore_ascii_case("lmstudio")
+                || seg.eq_ignore_ascii_case(".lmstudio")
+        })
+    })
+}
+
 fn dir_contains_direct_gguf(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
@@ -413,7 +457,7 @@ fn dir_contains_direct_gguf(dir: &Path) -> bool {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let s = name.to_string_lossy();
-        if s.len() > 5 && s[s.len() - 5..].eq_ignore_ascii_case(".gguf") && entry.path().is_file() {
+        if has_gguf_ext(&s) && entry.path().is_file() {
             return true;
         }
     }
@@ -425,7 +469,7 @@ fn list_direct_gguf_names(dir: &Path) -> Vec<String> {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let s = entry.file_name().to_string_lossy().into_owned();
-            if s.len() > 5 && s[s.len() - 5..].eq_ignore_ascii_case(".gguf") {
+            if has_gguf_ext(&s) {
                 names.push(s);
             }
         }

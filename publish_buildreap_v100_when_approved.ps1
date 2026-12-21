@@ -21,12 +21,79 @@ $Version = '1.0.0'
 $Tag = "v$Version"
 $ZipPath = Join-Path $RepoRoot "release_publish_v100\BuildReap-v$Version-win-x64-Portable.zip"
 $ShaPath = "$ZipPath.sha256"
+$PortableDir = Join-Path $RepoRoot "release_publish_v100\BuildReap-v$Version-Portable"
+$ManifestPath = Join-Path $PortableDir 'BUILD_MANIFEST.json'
+$DefenderLog = Join-Path $RepoRoot 'release_publish_v100\defender_scan_v100.log'
+$DonePath = Join-Path $RepoRoot 'sandbox_results\DONE.json'
+$ScoopPath = Join-Path $RepoRoot 'packaging\buildreap.json'
+$WingetInstaller = Join-Path $RepoRoot 'packaging\winget\byahmadammar.BuildReap.installer.yaml'
 
-if (-not (Test-Path $ZipPath) -or -not (Test-Path $ShaPath)) {
-    throw "Release artifacts missing under release_publish_v100\. Run scripts/package_portable.ps1 first."
+foreach ($req in @($ZipPath, $ShaPath, $ManifestPath, $DefenderLog, $DonePath, $ScoopPath, $WingetInstaller)) {
+    if (-not (Test-Path $req)) {
+        throw "Required pre-publish artifact missing: $req"
+    }
 }
 
-$ZipSha = ((Get-Content $ShaPath -Raw).Trim() -split '\s+')[0]
+# Preflight 1: clean git working tree (ignore only gitignored build/staging dirs).
+$Dirty = (git status --porcelain | Out-String).Trim()
+if (-not [string]::IsNullOrWhiteSpace($Dirty)) {
+    throw "ABORTED: Git working tree is not clean:`n$Dirty"
+}
+
+# Preflight 2: Sandbox DONE.json passed and code matches tested_head.
+$Done = Get-Content $DonePath -Raw | ConvertFrom-Json
+if ($Done.all_passed -ne $true) {
+    throw "ABORTED: sandbox_results\DONE.json does not report all_passed=true."
+}
+$CurrentHead = (git rev-parse HEAD | Out-String).Trim()
+$TestedHead = if ($Done.PSObject.Properties.Name -contains 'tested_head') { [string]$Done.tested_head } else { '' }
+if ([string]::IsNullOrWhiteSpace($TestedHead)) {
+    throw "ABORTED: sandbox_results\DONE.json is missing tested_head."
+}
+if ($TestedHead -ne $CurrentHead) {
+    git cat-file -e "$TestedHead^{commit}" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "ABORTED: tested_head ($TestedHead) is not a valid commit in this repository."
+    }
+    $ChangedFiles = @(git diff --name-only "$TestedHead..$CurrentHead" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $CodeDrift = @($ChangedFiles | Where-Object { $_ -match '^(crates/|tests/|Cargo\.toml$|Cargo\.lock$|\.cargo/)' })
+    if ($CodeDrift.Count -gt 0) {
+        throw "ABORTED: Source/test files changed since tested_head ($TestedHead): $($CodeDrift -join ', ')"
+    }
+    Write-Host "[preflight] HEAD ($CurrentHead) differs from tested_head ($TestedHead) only in docs/packaging/metadata ($($ChangedFiles.Count) files)."
+}
+else {
+    Write-Host "[preflight] HEAD matches tested_head ($CurrentHead)."
+}
+
+# Preflight 3: SHA-256 parity across ZIP, sidecar, Scoop, Winget, EXE, and BUILD_MANIFEST.json.
+$ActualZipSha = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$SidecarSha = (((Get-Content $ShaPath -Raw).Trim() -split '\s+')[0]).ToLowerInvariant()
+$ScoopSha = ([string]((Get-Content $ScoopPath -Raw | ConvertFrom-Json).hash)).ToLowerInvariant()
+$WingetRaw = Get-Content $WingetInstaller -Raw
+$WingetMatch = [regex]::Match($WingetRaw, '(?m)^\s*InstallerSha256:\s*([0-9A-Fa-f]{64})\s*$')
+if (-not $WingetMatch.Success) {
+    throw "ABORTED: Could not parse InstallerSha256 in $WingetInstaller"
+}
+$WingetSha = $WingetMatch.Groups[1].Value.ToLowerInvariant()
+if ($ActualZipSha -ne $SidecarSha -or $ActualZipSha -ne $ScoopSha -or $ActualZipSha -ne $WingetSha) {
+    throw "ABORTED: ZIP SHA-256 parity mismatch! actual=$ActualZipSha sidecar=$SidecarSha scoop=$ScoopSha winget=$WingetSha"
+}
+$ManifestObj = Get-Content $ManifestPath -Raw | ConvertFrom-Json
+$ActualExeSha = (Get-FileHash -Path (Join-Path $PortableDir 'buildreap.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($ActualExeSha -ne ([string]$ManifestObj.executable_sha256).ToLowerInvariant()) {
+    throw "ABORTED: EXE SHA-256 mismatch vs BUILD_MANIFEST.json! actual=$ActualExeSha manifest=$($ManifestObj.executable_sha256)"
+}
+$ZipSha = $ActualZipSha
+Write-Host "[preflight] SHA-256 parity verified across ZIP, .sha256, Scoop, Winget, and EXE."
+
+# Preflight 4: Microsoft Defender log clean (2 scans, all ExitCode: 0).
+$DefText = Get-Content $DefenderLog -Raw
+$ExitCodes = @([regex]::Matches($DefText, 'ExitCode:\s*(\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
+if ($ExitCodes.Count -lt 2 -or ($ExitCodes | Where-Object { $_ -ne 0 }).Count -gt 0) {
+    throw "ABORTED: Defender scan log does not confirm clean ExitCode: 0 for EXE and ZIP ($DefenderLog)."
+}
+Write-Host "[preflight] Defender scan log verified clean ($($ExitCodes.Count) scans, ExitCode: 0)."
 
 # Verify gh CLI authentication.
 gh auth status | Out-Null
@@ -136,12 +203,22 @@ $ReleaseNotes = $ReleaseNotes.Replace('__VERSION__', $Version).Replace('__ZIP_SH
 $NotesFile = Join-Path $env:TEMP "buildreap_release_notes_$Tag.md"
 Set-Content -Path $NotesFile -Value $ReleaseNotes -Encoding UTF8
 try {
-    gh release create $Tag $ZipPath $ShaPath `
-        --repo $FullRepo `
-        --title "BuildReap $Tag — Safe Developer & AI Bloat Reclaimer" `
-        --notes-file $NotesFile `
-        --latest
-    if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+    gh release view $Tag --repo $FullRepo 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "[publish] Release $Tag already exists; updating assets & notes idempotently..."
+        gh release upload $Tag $ZipPath $ShaPath --repo $FullRepo --clobber
+        if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+        gh release edit $Tag --repo $FullRepo --title "BuildReap $Tag — Safe Developer & AI Bloat Reclaimer" --notes-file $NotesFile --latest
+        if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
+    }
+    else {
+        gh release create $Tag $ZipPath $ShaPath `
+            --repo $FullRepo `
+            --title "BuildReap $Tag — Safe Developer & AI Bloat Reclaimer" `
+            --notes-file $NotesFile `
+            --latest
+        if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
+    }
 }
 finally {
     if (Test-Path $NotesFile) { Remove-Item -Force $NotesFile }

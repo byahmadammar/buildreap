@@ -4,16 +4,53 @@ use buildreap_core::{
 };
 use buildreap_engine::{
     build_dry_run_plan, compute_plan_sha256, execute_cleanup_plan, is_path_pinned,
-    load_and_verify_plan_file, load_keep_list, save_plan_to_file, validate_path_not_blocked,
-    verify_plan_integrity, CleanupMode, CleanupPlan,
+    load_and_verify_plan_file, load_keep_list, validate_path_not_blocked, verify_plan_integrity,
+    CleanupMode, CleanupPlan,
 };
 use serde_json::{json, Map, Value};
-use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Component, Path, PathBuf};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "buildreap";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB hard cap
+const MAX_MCP_HEADER_LINE_BYTES: usize = 16 * 1024; // 16 KiB per header line
+const MAX_MCP_HEADERS: usize = 64;
+
+const RESERVED_CONFIG_FILENAMES: &[&str] = &[
+    "keep_list.json",
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "jsconfig.json",
+    "composer.json",
+    "angular.json",
+    "settings.json",
+    "launch.json",
+    "tasks.json",
+    "manifest.json",
+];
+
+const BLOCKED_PLAN_ROOT_DIRS: &[&str] = &[
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "$recycle.bin",
+    "system volume information",
+    "perflogs",
+    "recovery",
+    "boot",
+    "efi",
+    "config.msi",
+    "msocache",
+    "onedrivetemp",
+];
+
+const BLOCKED_PLAN_SEGMENTS: &[&str] = &[".git", ".ssh", ".gnupg", ".aws", ".kube"];
 
 const ERR_PARSE_ERROR: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
@@ -137,15 +174,52 @@ pub fn handle_mcp_jsonrpc_message(raw_json: &str, data_dir: Option<&Path>) -> Op
     Some(response)
 }
 
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> Result<usize, String> {
+    buf.clear();
+    let limit = max_bytes.saturating_add(1) as u64;
+    let bytes_read = reader
+        .take(limit)
+        .read_line(buf)
+        .map_err(|e| format!("MCP stdin read error: {}", e))?;
+    if bytes_read > max_bytes {
+        return Err(format!(
+            "MCP line length exceeds maximum allowed size of {} bytes",
+            max_bytes
+        ));
+    }
+    Ok(bytes_read)
+}
+
+fn parse_content_length(raw: &str) -> Result<usize, String> {
+    let digits = raw.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Invalid Content-Length header '{}'", digits));
+    }
+    let parsed: u64 = digits
+        .parse()
+        .map_err(|e| format!("Invalid Content-Length header '{}': {}", digits, e))?;
+    if parsed == 0 {
+        return Err("Invalid Content-Length header: must be greater than 0".to_string());
+    }
+    if parsed > MAX_MCP_MESSAGE_BYTES as u64 {
+        return Err(format!(
+            "Content-Length {} exceeds maximum allowed message size of {} bytes",
+            parsed, MAX_MCP_MESSAGE_BYTES
+        ));
+    }
+    Ok(parsed as usize)
+}
+
 fn read_next_message<R: BufRead>(
     reader: &mut R,
 ) -> Result<Option<(TransportFraming, String)>, String> {
     let mut line = String::new();
     loop {
-        line.clear();
-        let bytes_read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("MCP stdin read error: {}", e))?;
+        let bytes_read = read_bounded_line(reader, &mut line, MAX_MCP_MESSAGE_BYTES)?;
         if bytes_read == 0 {
             return Ok(None);
         }
@@ -156,17 +230,19 @@ fn read_next_message<R: BufRead>(
         }
 
         if let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "content-length:") {
-            let content_len: usize = rest
-                .trim()
-                .parse()
-                .map_err(|e| format!("Invalid Content-Length header '{}': {}", rest.trim(), e))?;
+            let content_len = parse_content_length(rest)?;
 
-            // Consume remaining headers until blank line.
+            // Consume remaining headers until blank line (bounded count and line length).
+            let mut header_count = 1usize;
             loop {
-                line.clear();
-                let header_read = reader
-                    .read_line(&mut line)
-                    .map_err(|e| format!("MCP header read error: {}", e))?;
+                header_count += 1;
+                if header_count > MAX_MCP_HEADERS {
+                    return Err(format!(
+                        "MCP request exceeded maximum header count ({})",
+                        MAX_MCP_HEADERS
+                    ));
+                }
+                let header_read = read_bounded_line(reader, &mut line, MAX_MCP_HEADER_LINE_BYTES)?;
                 if header_read == 0 {
                     return Err("Unexpected EOF while reading MCP headers".to_string());
                 }
@@ -553,6 +629,217 @@ fn tool_scan_developer_bloat(args: &Map<String, Value>, data_dir: Option<&Path>)
     tool_json_result(&payload, false)
 }
 
+fn metadata_is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn validate_save_plan_path(raw: &str, data_dir: Option<&Path>) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("parameter 'save_plan_path' must be a non-empty path".to_string());
+    }
+    if raw.contains('\0') {
+        return Err("rejected 'save_plan_path': path contains NUL byte".to_string());
+    }
+
+    let unified = raw.replace('/', "\\");
+    if unified.starts_with(r"\\.\") {
+        return Err(
+            "rejected 'save_plan_path': Win32 device namespace paths are forbidden".to_string(),
+        );
+    }
+    let stripped = unified
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| unified.strip_prefix(r"\\?\unc\"))
+        .map(|s| format!(r"\\{}", s))
+        .or_else(|| unified.strip_prefix(r"\\?\").map(|s| s.to_string()))
+        .unwrap_or(unified);
+
+    let path = PathBuf::from(&stripped);
+    if !path.is_absolute() {
+        return Err("rejected 'save_plan_path': path must be absolute".to_string());
+    }
+
+    let mut normal_segments: Vec<String> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                return Err(
+                    "rejected 'save_plan_path': '..' path traversal components are forbidden"
+                        .to_string(),
+                );
+            }
+            Component::CurDir => {
+                return Err(
+                    "rejected 'save_plan_path': '.' path components are forbidden".to_string(),
+                );
+            }
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| "rejected 'save_plan_path': non-UTF-8 segment".to_string())?;
+                if s.contains(':') {
+                    return Err(format!(
+                        "rejected 'save_plan_path': alternate data stream ':' forbidden in '{}'",
+                        s
+                    ));
+                }
+                if s.ends_with('.') || s.ends_with(' ') {
+                    return Err(format!(
+                        "rejected 'save_plan_path': trailing dot/space forbidden in '{}'",
+                        s
+                    ));
+                }
+                let lower = s.to_ascii_lowercase();
+                if BLOCKED_PLAN_SEGMENTS.contains(&lower.as_str()) {
+                    return Err(format!(
+                        "rejected 'save_plan_path': sensitive directory '{}' is forbidden",
+                        s
+                    ));
+                }
+                normal_segments.push(lower);
+            }
+            Component::Prefix(_) | Component::RootDir => {}
+        }
+    }
+
+    if normal_segments.len() < 2 {
+        return Err(
+            "rejected 'save_plan_path': must reside inside a subdirectory (not drive root)"
+                .to_string(),
+        );
+    }
+    if let Some(first) = normal_segments
+        .first()
+        .filter(|first| BLOCKED_PLAN_ROOT_DIRS.contains(&first.as_str()))
+    {
+        return Err(format!(
+            "rejected 'save_plan_path': system directory '{}' is forbidden",
+            first
+        ));
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "rejected 'save_plan_path': missing file name".to_string())?;
+    let file_name_lower = file_name.to_ascii_lowercase();
+    if !file_name_lower.ends_with(".json") {
+        return Err("rejected 'save_plan_path': file extension must be '.json'".to_string());
+    }
+    if RESERVED_CONFIG_FILENAMES.contains(&file_name_lower.as_str()) {
+        return Err(format!(
+            "rejected 'save_plan_path': reserved config filename '{}' is forbidden",
+            file_name
+        ));
+    }
+
+    // Refuse overwriting any existing file, directory, or symlink/reparse point.
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if metadata_is_reparse_or_symlink(&meta) {
+                return Err(format!(
+                    "rejected 'save_plan_path': target '{}' is a symlink/reparse point",
+                    path.display()
+                ));
+            }
+            return Err(format!(
+                "rejected 'save_plan_path': refusing to overwrite existing path '{}'",
+                path.display()
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "rejected 'save_plan_path': cannot inspect '{}': {}",
+                path.display(),
+                e
+            ));
+        }
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| "rejected 'save_plan_path': missing parent directory".to_string())?;
+
+    // Check every existing ancestor up to root for symlinks/reparse points.
+    let mut ancestor = Some(parent);
+    while let Some(dir) = ancestor {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if metadata_is_reparse_or_symlink(&meta) {
+                    return Err(format!(
+                        "rejected 'save_plan_path': ancestor '{}' is a symlink/reparse point",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "rejected 'save_plan_path': cannot inspect ancestor '{}': {}",
+                    dir.display(),
+                    e
+                ));
+            }
+        }
+        ancestor = dir.parent();
+    }
+
+    // Allow creating subdirectories only inside <data_dir>; otherwise parent must already exist.
+    let inside_data_dir = data_dir
+        .map(|d| {
+            let base = normalize_path_key(d);
+            let candidate = normalize_path_key(parent);
+            candidate == base || candidate.starts_with(&format!("{}\\", base))
+        })
+        .unwrap_or(false);
+
+    if !parent.exists() {
+        if inside_data_dir {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create plan directory '{}': {}",
+                    parent.display(),
+                    e
+                )
+            })?;
+        } else {
+            return Err(format!(
+                "rejected 'save_plan_path': parent directory '{}' does not exist",
+                parent.display()
+            ));
+        }
+    }
+
+    Ok(path)
+}
+
+fn write_plan_exclusively(plan: &CleanupPlan, out_path: &Path) -> Result<(), String> {
+    let serialized = serde_json::to_string_pretty(plan)
+        .map_err(|e| format!("failed to serialize cleanup plan: {}", e))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out_path)
+        .map_err(|e| format!("failed to create plan file '{}': {}", out_path.display(), e))?;
+    file.write_all(serialized.as_bytes())
+        .map_err(|e| format!("failed to write plan file '{}': {}", out_path.display(), e))?;
+    file.sync_all()
+        .map_err(|e| format!("failed to flush plan file '{}': {}", out_path.display(), e))?;
+    Ok(())
+}
+
 fn tool_preview_cleanup_plan(args: &Map<String, Value>, data_dir: Option<&Path>) -> Value {
     let opts = match build_scan_options(args, data_dir) {
         Ok(o) => o,
@@ -576,7 +863,10 @@ fn tool_preview_cleanup_plan(args: &Map<String, Value>, data_dir: Option<&Path>)
 
     let save_path: Option<PathBuf> = match args.get("save_plan_path") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) if !s.trim().is_empty() => Some(PathBuf::from(s)),
+        Some(Value::String(s)) => match validate_save_plan_path(s, data_dir) {
+            Ok(p) => Some(p),
+            Err(e) => return tool_text_result(e, true),
+        },
         Some(_) => {
             return tool_text_result(
                 "parameter 'save_plan_path' must be a non-empty string".to_string(),
@@ -609,11 +899,8 @@ fn tool_preview_cleanup_plan(args: &Map<String, Value>, data_dir: Option<&Path>)
 
     let mut saved_plan_path = None;
     if let Some(ref out_path) = save_path {
-        if let Err(e) = save_plan_to_file(&plan, out_path) {
-            return tool_text_result(
-                format!("Failed to save plan to '{}': {}", out_path.display(), e),
-                true,
-            );
+        if let Err(e) = write_plan_exclusively(&plan, out_path) {
+            return tool_text_result(e, true);
         }
         saved_plan_path = Some(out_path.to_string_lossy().to_string());
     }
@@ -761,5 +1048,126 @@ fn tool_reclaim_approved_plan(args: &Map<String, Value>, data_dir: Option<&Path>
             tool_json_result(&payload, false)
         }
         Err(e) => tool_text_result(format!("Cleanup execution rejected/failed: {}", e), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn rejects_oversized_and_malformed_content_length() {
+        let oversized = format!("Content-Length: {}\r\n\r\n{{}}", MAX_MCP_MESSAGE_BYTES + 1);
+        let mut cursor = Cursor::new(oversized.as_bytes());
+        let err = read_next_message(&mut cursor).unwrap_err();
+        assert!(err.contains("exceeds maximum"), "unexpected error: {}", err);
+
+        for bad in [
+            "Content-Length: 999999999999\r\n\r\n",
+            "Content-Length: -5\r\n\r\n",
+            "Content-Length: +10\r\n\r\n",
+            "Content-Length: 0\r\n\r\n",
+            "Content-Length: abc\r\n\r\n",
+        ] {
+            let mut c = Cursor::new(bad.as_bytes());
+            assert!(
+                read_next_message(&mut c).is_err(),
+                "expected rejection for {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_valid_content_length_and_newline_frames() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let framed = format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+        let mut c1 = Cursor::new(framed.as_bytes());
+        let (f1, p1) = read_next_message(&mut c1).unwrap().unwrap();
+        assert_eq!(f1, TransportFraming::ContentLength);
+        assert_eq!(p1, body);
+
+        let nl = format!("{}\n", body);
+        let mut c2 = Cursor::new(nl.as_bytes());
+        let (f2, p2) = read_next_message(&mut c2).unwrap().unwrap();
+        assert_eq!(f2, TransportFraming::Newline);
+        assert_eq!(p2, body);
+    }
+
+    #[test]
+    fn rejects_unsafe_save_plan_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+
+        let bad_cases = vec![
+            "".to_string(),
+            "relative_plan.json".to_string(),
+            tmp.path()
+                .join("a")
+                .join("..")
+                .join("plan.json")
+                .to_string_lossy()
+                .to_string(),
+            tmp.path().join("plan.txt").to_string_lossy().to_string(),
+            tmp.path()
+                .join("keep_list.json")
+                .to_string_lossy()
+                .to_string(),
+            tmp.path()
+                .join("package.json")
+                .to_string_lossy()
+                .to_string(),
+            tmp.path()
+                .join(".git")
+                .join("plan.json")
+                .to_string_lossy()
+                .to_string(),
+            tmp.path()
+                .join("plan.json:stream")
+                .to_string_lossy()
+                .to_string(),
+            format!("{}\\plan.json ", tmp.path().display()),
+            format!("{}\\plan.json.", tmp.path().display()),
+        ];
+
+        for bad in &bad_cases {
+            assert!(
+                validate_save_plan_path(bad, Some(&data_dir)).is_err(),
+                "expected rejection for '{}'",
+                bad
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            assert!(
+                validate_save_plan_path(r"C:\Windows\System32\evil.json", Some(&data_dir)).is_err()
+            );
+            assert!(validate_save_plan_path(r"C:\plan.json", Some(&data_dir)).is_err());
+            assert!(validate_save_plan_path(r"\\.\pipe\plan.json", Some(&data_dir)).is_err());
+        }
+
+        // Existing file must never be overwritten.
+        let existing = tmp.path().join("existing.json");
+        fs::write(&existing, "{}").unwrap();
+        assert!(validate_save_plan_path(&existing.to_string_lossy(), Some(&data_dir)).is_err());
+    }
+
+    #[test]
+    fn allows_new_json_plan_inside_temp_and_data_dir_without_overwrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+
+        let plan_in_data = data_dir.join("plans").join("dry_run_1.json");
+        let validated =
+            validate_save_plan_path(&plan_in_data.to_string_lossy(), Some(&data_dir)).unwrap();
+        let plan = build_dry_run_plan(&[], CleanupMode::RecycleBin, false).unwrap();
+        write_plan_exclusively(&plan, &validated).unwrap();
+        assert!(validated.exists());
+
+        // Second write to the exact same path must be rejected (no overwrite).
+        assert!(write_plan_exclusively(&plan, &validated).is_err());
+        assert!(validate_save_plan_path(&plan_in_data.to_string_lossy(), Some(&data_dir)).is_err());
     }
 }

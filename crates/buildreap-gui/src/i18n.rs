@@ -36,6 +36,10 @@ pub struct Strings {
     pub kpi_total_physical: &'static str,
     pub kpi_selected_clean: &'static str,
     pub kpi_shielded_active: &'static str,
+    pub kpi_sub_items_scanned: &'static str,
+    pub kpi_sub_ntfs_physical: &'static str,
+    pub kpi_sub_selected: &'static str,
+    pub kpi_sub_shielded: &'static str,
 
     // Drive Bar
     pub drive_space_title: &'static str,
@@ -116,6 +120,9 @@ pub struct Strings {
     pub modal_items_label: &'static str,
     pub modal_total_label: &'static str,
     pub modal_mode_label: &'static str,
+    pub modal_sub_verified: &'static str,
+    pub modal_sub_physical: &'static str,
+    pub modal_sub_reverified: &'static str,
     pub modal_checks_title: &'static str,
     pub modal_check_reparse: &'static str,
     pub modal_check_blocklist: &'static str,
@@ -155,6 +162,10 @@ pub static EN: Strings = Strings {
     kpi_total_physical: "Total Physical Found",
     kpi_selected_clean: "Selected to Clean",
     kpi_shielded_active: "Shielded / Active",
+    kpi_sub_items_scanned: "items scanned",
+    kpi_sub_ntfs_physical: "NTFS physical size",
+    kpi_sub_selected: "selected",
+    kpi_sub_shielded: "Pinned / locked protected",
 
     drive_space_title: "Drive Free Space Projection",
     drive_reclaim_proj: "Selected Reclaim",
@@ -227,6 +238,9 @@ pub static EN: Strings = Strings {
     modal_items_label: "Planned Targets",
     modal_total_label: "Expected Reclaim",
     modal_mode_label: "Execution Mode",
+    modal_sub_verified: "verified entries",
+    modal_sub_physical: "true physical bytes",
+    modal_sub_reverified: "re-verified before delete",
     modal_checks_title: "Active Safety Guarantees",
     modal_check_reparse: "NTFS Junction & Symlink Escape Immunity",
     modal_check_blocklist: "Immutable OS / Source / .git / Lockfile Blocklist",
@@ -256,6 +270,10 @@ pub static AR: Strings = Strings {
     kpi_total_physical: "إجمالي الحجم الفعلي",
     kpi_selected_clean: "محدد للتنظيف",
     kpi_shielded_active: "محمي / نشط",
+    kpi_sub_items_scanned: "عنصر مفحوص",
+    kpi_sub_ntfs_physical: "الحجم الفعلي NTFS",
+    kpi_sub_selected: "محدد",
+    kpi_sub_shielded: "مثبت / مقفل ومحمي",
 
     drive_space_title: "توقعات المساحة الحرة على القرص",
     drive_reclaim_proj: "المحدد للاسترداد",
@@ -327,6 +345,9 @@ pub static AR: Strings = Strings {
     modal_items_label: "الأهداف المخططة",
     modal_total_label: "الاسترداد المتوقع",
     modal_mode_label: "وضع التنفيذ",
+    modal_sub_verified: "أهداف موثقة",
+    modal_sub_physical: "بايتات فعلية حقيقية",
+    modal_sub_reverified: "يعاد التحقق قبل الحذف",
     modal_checks_title: "ضمانات الأمان المفعلة",
     modal_check_reparse: "حماية كاملة ضد وصلات NTFS والروابط الرمزية",
     modal_check_blocklist: "قائمة حظر ثابتة للنظام والمصدر ومجلد .git",
@@ -351,6 +372,189 @@ pub static AR: Strings = Strings {
 /// and for unit tests.
 pub fn tr(_lang: Language, text: &str) -> String {
     text.to_string()
+}
+
+/// Splits a single line containing Arabic text into visually ordered
+/// `(RunKind, String)` segments WITHOUT altering Arabic codepoints so
+/// `epaint 0.38` / `harfrust 0.15` shapes each Arabic run natively RTL and
+/// each embedded ASCII/digit/path run natively LTR (preventing digit and
+/// technical-token reversal inside mixed Arabic labels).
+pub fn split_visual_bidi_sections(line: &str) -> Vec<String> {
+    if line.is_empty() || !contains_arabic(line) {
+        return vec![line.to_string()];
+    }
+
+    let chars: Vec<char> = line.chars().collect();
+    let mut runs: Vec<(RunKind, String)> = Vec::new();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        let starts_signed_num =
+            matches!(ch, '+' | '-') && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit());
+        let starts_dot_token =
+            ch == '.' && chars.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric());
+
+        let kind = if is_arabic_char(ch) {
+            RunKind::Rtl
+        } else if ch.is_ascii_alphanumeric() || starts_signed_num || starts_dot_token {
+            RunKind::Ltr
+        } else {
+            RunKind::Neutral
+        };
+
+        let mut buf = String::new();
+        buf.push(ch);
+        i += 1;
+
+        match kind {
+            RunKind::Rtl => {
+                while i < chars.len() {
+                    let c = chars[i];
+                    if is_arabic_char(c) || is_arabic_diacritic(c) {
+                        buf.push(c);
+                        i += 1;
+                    } else if c == ' ' {
+                        // Absorb spaces between consecutive Arabic words so harfrust
+                        // shapes the whole Arabic phrase smoothly as one RTL run.
+                        let mut k = i;
+                        while k < chars.len() && chars[k] == ' ' {
+                            k += 1;
+                        }
+                        if k < chars.len() && is_arabic_char(chars[k]) {
+                            while i < k {
+                                buf.push(chars[i]);
+                                i += 1;
+                            }
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            RunKind::Ltr => {
+                while i < chars.len() {
+                    let next = chars[i];
+                    if is_ltr_token_char(next) {
+                        if matches!(next, '.' | ':' | '-') {
+                            let after = chars.get(i + 1).copied();
+                            let continues = after.is_some_and(|a| {
+                                a.is_ascii_alphanumeric() || matches!(a, '\\' | '/' | '_' | '.')
+                            });
+                            if !continues {
+                                break;
+                            }
+                        } else if next == '/' {
+                            let after = chars.get(i + 1).copied();
+                            let continues = after.is_some_and(|a| {
+                                a.is_ascii_alphanumeric()
+                                    || matches!(a, '\\' | '/' | '_' | '.' | '-')
+                            });
+                            let trailing_slash = after.is_none_or(|a| a.is_whitespace());
+                            if !continues && !trailing_slash {
+                                break;
+                            }
+                        } else if next == '\\' {
+                            let after = chars.get(i + 1).copied();
+                            let keep = after.is_none_or(|a| {
+                                a.is_ascii_alphanumeric()
+                                    || matches!(a, '\\' | '/' | '_' | '.' | ')' | ']')
+                                    || a.is_whitespace()
+                            });
+                            if !keep {
+                                break;
+                            }
+                        }
+                        buf.push(next);
+                        i += 1;
+                    } else if next == ' ' || next == '\u{2022}' {
+                        // Keep multi-word LTR phrases like "77.04 GiB" or "32 dirs • 18 ms"
+                        // inside a single LTR section when no Arabic intervenes.
+                        let mut k = i;
+                        while k < chars.len() && (chars[k] == ' ' || chars[k] == '\u{2022}') {
+                            k += 1;
+                        }
+                        let next_starts_ltr = k < chars.len()
+                            && (chars[k].is_ascii_alphanumeric()
+                                || (matches!(chars[k], '+' | '-')
+                                    && chars.get(k + 1).is_some_and(|c| c.is_ascii_digit()))
+                                || (chars[k] == '.'
+                                    && chars
+                                        .get(k + 1)
+                                        .is_some_and(|c| c.is_ascii_alphanumeric())));
+                        if next_starts_ltr {
+                            while i < k {
+                                buf.push(chars[i]);
+                                i += 1;
+                            }
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            RunKind::Neutral => {
+                while i < chars.len() {
+                    let c = chars[i];
+                    let next_signed = matches!(c, '+' | '-')
+                        && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
+                    let next_dot =
+                        c == '.' && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric());
+                    if is_arabic_char(c) || c.is_ascii_alphanumeric() || next_signed || next_dot {
+                        break;
+                    }
+                    buf.push(c);
+                    i += 1;
+                }
+            }
+        }
+        runs.push((kind, buf));
+    }
+
+    runs.into_iter()
+        .rev()
+        .map(|(kind, text)| match kind {
+            RunKind::Rtl | RunKind::Ltr => text,
+            RunKind::Neutral => text.chars().rev().map(mirror_bracket).collect(),
+        })
+        .collect()
+}
+
+/// Builds an [`egui::text::LayoutJob`] that isolates Arabic RTL runs from
+/// embedded ASCII/numeric LTR runs as independent sections so `harfrust`
+/// shapes Arabic natively RTL without reversing numbers or technical tokens.
+pub fn bidi_layout_job(
+    text: &str,
+    font_id: egui::FontId,
+    color: egui::Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let fmt = egui::TextFormat {
+        font_id,
+        color,
+        ..Default::default()
+    };
+    if !contains_arabic(text) {
+        job.append(text, 0.0, fmt);
+        return job;
+    }
+    let mut first_line = true;
+    for line in text.split('\n') {
+        if !first_line {
+            job.append("\n", 0.0, fmt.clone());
+        }
+        first_line = false;
+        for section in split_visual_bidi_sections(line) {
+            if !section.is_empty() {
+                job.append(&section, 0.0, fmt.clone());
+            }
+        }
+    }
+    job
 }
 
 #[allow(dead_code)]
@@ -933,5 +1137,51 @@ mod tests {
             let v = shape_arabic_visual(sample);
             assert!(!v.is_empty());
         }
+    }
+
+    #[test]
+    fn bidi_sections_keep_numbers_and_ltr_tokens_intact() {
+        assert_eq!(
+            split_visual_bidi_sections("English only 123"),
+            vec!["English only 123"]
+        );
+
+        let age = split_visual_bidi_sections("68 يوم");
+        assert!(age.iter().any(|s| s == "68"), "got {age:?}");
+        assert!(age.iter().any(|s| s == "يوم"), "got {age:?}");
+
+        let free = split_visual_bidi_sections("المتوقعة بعد التنظيف: 77.04 GiB");
+        assert!(free.iter().any(|s| s == "77.04 GiB"), "got {free:?}");
+        assert_eq!(free.first().map(String::as_str), Some("77.04 GiB"));
+
+        let tab = split_visual_bidi_sections("الكل القابل للاسترداد (13)");
+        assert!(tab.iter().any(|s| s == "13"), "got {tab:?}");
+
+        let ntfs = split_visual_bidi_sections("حسابات قرص NTFS");
+        assert!(ntfs.iter().any(|s| s == "NTFS"), "got {ntfs:?}");
+
+        let scan = split_visual_bidi_sections("اكتمل الفحص: 32 dirs \u{2022} 18 ms");
+        assert!(
+            scan.iter().any(|s| s == "32 dirs \u{2022} 18 ms"),
+            "got {scan:?}"
+        );
+
+        let hint = split_visual_bidi_sections("أضف مسار مجلد للفحص (مثال: D:\\Projects)...");
+        assert!(hint.iter().any(|s| s == "D:\\Projects"), "got {hint:?}");
+
+        let reclaim = split_visual_bidi_sections("+88.25 MiB المحدد للاسترداد");
+        assert!(reclaim.iter().any(|s| s == "+88.25 MiB"), "got {reclaim:?}");
+
+        let drive = split_visual_bidi_sections("توقعات المساحة الحرة على القرص  (C:\\)");
+        assert!(drive.iter().any(|s| s == "C:\\"), "got {drive:?}");
+
+        let git = split_visual_bidi_sections("قائمة حظر ثابتة للنظام والمصدر ومجلد .git");
+        assert!(git.iter().any(|s| s == ".git"), "got {git:?}");
+
+        let modal_check = split_visual_bidi_sections("حماية كاملة ضد وصلات NTFS والروابط الرمزية");
+        assert!(
+            modal_check.iter().any(|s| s == "NTFS"),
+            "got {modal_check:?}"
+        );
     }
 }

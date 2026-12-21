@@ -127,11 +127,8 @@ pub(crate) fn strip_extended_prefix_str(raw: &str) -> Result<String, &'static st
         return Err("Win32 device namespace paths are forbidden");
     }
 
-    if let Some(rest) = unified.strip_prefix(r"\\?\UNC\") {
-        return Ok(format!(r"\\{}", rest));
-    }
-    if let Some(rest) = unified.strip_prefix(r"\\?\unc\") {
-        return Ok(format!(r"\\{}", rest));
+    if unified.len() >= 8 && unified.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\unc\") {
+        return Ok(format!(r"\\{}", &unified[8..]));
     }
     if let Some(rest) = unified.strip_prefix(r"\\?\") {
         return Ok(rest.to_string());
@@ -161,15 +158,14 @@ pub(crate) fn normalize_windows_display_path(path: &Path) -> Result<String, &'st
 pub(crate) fn normalize_for_comparison(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let unified = raw.replace('/', "\\");
-    let stripped = if let Some(rest) = unified.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{}", rest)
-    } else if let Some(rest) = unified.strip_prefix(r"\\?\unc\") {
-        format!(r"\\{}", rest)
-    } else if let Some(rest) = unified.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        unified
-    };
+    let stripped =
+        if unified.len() >= 8 && unified.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\unc\") {
+            format!(r"\\{}", &unified[8..])
+        } else if let Some(rest) = unified.strip_prefix(r"\\?\") {
+            rest.to_string()
+        } else {
+            unified
+        };
 
     #[cfg(windows)]
     {
@@ -264,6 +260,12 @@ fn parse_windows_components(raw: &str) -> Result<(String, Vec<String>), &'static
         }
         if seg == ".." {
             return Err("path traversal '..' components are forbidden");
+        }
+        if seg.contains(':') {
+            return Err("NTFS alternate data streams (':') are forbidden in cleanup paths");
+        }
+        if seg.ends_with('.') || seg.ends_with(' ') {
+            return Err("trailing '.' or space characters on path segments are forbidden");
         }
         comps.push(seg.to_lowercase());
     }
@@ -375,8 +377,12 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
         ));
     }
 
-    // Reject any path containing a `.git` component (or targeting `.git`)
-    if comps.iter().any(|c| c == ".git") {
+    // Reject any path containing a `.git` component (or targeting `.git`),
+    // normalizing trailing dots/spaces as defense-in-depth against Win32 aliasing.
+    if comps
+        .iter()
+        .any(|c| c.trim_end_matches([' ', '.']) == ".git")
+    {
         return Err(blocked(
             path,
             "`.git` directory or internal git path is protected",
@@ -384,8 +390,8 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
     }
 
     // Reject source files and lockfiles as direct deletion targets
-    let last = &comps[comps.len() - 1];
-    if BLOCKED_LOCKFILES.iter().any(|lf| last == lf) {
+    let last = comps[comps.len() - 1].trim_end_matches([' ', '.']);
+    if BLOCKED_LOCKFILES.contains(&last) {
         return Err(blocked(
             path,
             format!(
@@ -489,8 +495,12 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
                         ),
                     ));
                 }
-                // Deeper than AppData\Local\<app>: require recognized cache/temp marker
-                if comps.len() >= 6 && appdata_tier == "local" {
+                // Deeper than AppData\{Local,Roaming,LocalLow}\<app>: require recognized cache/temp marker
+                if comps.len() >= 6
+                    && (appdata_tier == "local"
+                        || appdata_tier == "roaming"
+                        || appdata_tier == "locallow")
+                {
                     let app_and_below = &comps[4..];
                     let has_cache_marker = app_and_below.iter().any(|seg| {
                         ALLOWED_APPDATA_CACHE_MARKERS.iter().any(|m| seg == m)
@@ -501,7 +511,10 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
                     if !has_cache_marker {
                         return Err(blocked(
                             path,
-                            "AppData\\Local path is not inside a recognized cache or temp location",
+                            format!(
+                                "AppData\\{} path is not inside a recognized cache or temp location",
+                                appdata_tier
+                            ),
                         ));
                     }
                 }
