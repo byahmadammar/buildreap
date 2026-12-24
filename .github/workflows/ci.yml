@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-ci:
+    name: Windows x64 (fmt, clippy, test, release)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+
+      - name: Expose rust-lld on PATH
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sysroot = (rustc --print sysroot).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "rustc --print sysroot failed (exit $LASTEXITCODE)" }
+          $lldDir = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin'
+          if (Test-Path $lldDir) {
+            Add-Content -Path $env:GITHUB_PATH -Value $lldDir
+            Write-Host "Added rust-lld directory to PATH: $lldDir"
+          } else {
+            throw "Expected rust-lld directory not found: $lldDir"
+          }
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (rustfmt)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Lint workspace (clippy -D warnings)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # All unit and adversarial tests execute strictly inside disposable
+      # `tempfile::tempdir()` fixtures and never mutate host user directories.
+      - name: Run unit and adversarial test suite
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build static-CRT path-remapped release binary
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repoRoot = (Resolve-Path $env:GITHUB_WORKSPACE).Path
+          $cargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $rustupHome = if (-not [string]::IsNullOrWhiteSpace($env:RUSTUP_HOME)) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+          $userHome = $env:USERPROFILE
+
+          $remapFlags = @(
+            '-C target-feature=+crt-static',
+            "--remap-path-prefix=$repoRoot=/buildreap",
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$rustupHome=/rustup",
+            "--remap-path-prefix=$userHome=/user"
+          )
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = ($remapFlags -join ' ')
+
+          cargo build --release --target x86_64-pc-windows-msvc --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $exePath = Join-Path $repoRoot 'target\x86_64-pc-windows-msvc\release\buildreap.exe'
+          if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Expected release binary not found: $exePath"
+          }
+
+          $item = Get-Item -LiteralPath $exePath
+          $sizeBytes = $item.Length
+          $sizeMiB = [Math]::Round($sizeBytes / 1MB, 2)
+          $sha256 = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          Write-Host "Release binary verified: $exePath"
+          Write-Host "Size:    $sizeBytes bytes ($sizeMiB MiB)"
+          Write-Host "SHA-256: $sha256"

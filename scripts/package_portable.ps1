@@ -5,13 +5,17 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $RepoRoot
 
-$Version = '1.0.0'
-$ReleaseDir = Join-Path $RepoRoot 'release_publish_v100'
+$CargoTomlRaw = Get-Content (Join-Path $RepoRoot 'Cargo.toml') -Raw
+$VerMatch = [regex]::Match($CargoTomlRaw, '(?m)^version\s*=\s*"([^"]+)"')
+if (-not $VerMatch.Success) { throw "Could not read workspace version from Cargo.toml" }
+$Version = $VerMatch.Groups[1].Value
+$VerTag = ($Version -replace '\.', '')
+$ReleaseDir = Join-Path $RepoRoot "release_publish_v$VerTag"
 $PortableDir = Join-Path $ReleaseDir "BuildReap-v$Version-Portable"
 $ZipPath = Join-Path $ReleaseDir "BuildReap-v$Version-win-x64-Portable.zip"
 $ShaPath = "$ZipPath.sha256"
 $ExeSource = Join-Path $RepoRoot 'target\x86_64-pc-windows-msvc\release\buildreap.exe'
-$DefenderLog = Join-Path $ReleaseDir 'defender_scan_v100.log'
+$DefenderLog = Join-Path $ReleaseDir "defender_scan_v$VerTag.log"
 
 if (-not (Test-Path $ExeSource)) {
     throw "Release binary not found at $ExeSource. Run scripts/build_release.ps1 first."
@@ -95,22 +99,38 @@ Write-Host "[package] ZIP: $ZipPath"
 Write-Host "[package] ZIP SHA-256: $ZipSha256"
 Write-Host "[package] EXE SHA-256: $ExeSha256"
 
-# Stamp SHA-256 into Scoop and Winget manifests (UTF-8 without BOM).
+# Stamp version & SHA-256 into Scoop and Winget manifests (UTF-8 without BOM).
 $ScoopPath = Join-Path $RepoRoot 'packaging\buildreap.json'
 if (Test-Path $ScoopPath) {
     $Scoop = Get-Content $ScoopPath -Raw | ConvertFrom-Json
+    $Scoop.version = $Version
+    $Scoop.url = "https://github.com/byahmadammar/buildreap/releases/download/v$Version/BuildReap-v$Version-win-x64-Portable.zip"
+    $Scoop.extract_dir = "BuildReap-v$Version-Portable"
     $Scoop.hash = $ZipSha256
     $ScoopJson = ($Scoop | ConvertTo-Json -Depth 8) + "`n"
     [System.IO.File]::WriteAllText($ScoopPath, $ScoopJson, $Utf8NoBom)
-    Write-Host "[package] Updated Scoop manifest hash (UTF-8 no BOM)."
+    Write-Host "[package] Updated Scoop manifest version & hash (UTF-8 no BOM)."
 }
 
 $WingetInstaller = Join-Path $RepoRoot 'packaging\winget\byahmadammar.BuildReap.installer.yaml'
 if (Test-Path $WingetInstaller) {
     $WingetRaw = Get-Content $WingetInstaller -Raw
-    $WingetUpdated = [regex]::Replace($WingetRaw, '(?m)^(    InstallerSha256:\s*)[0-9A-Fa-f]{64}\s*$', "`${1}$($ZipSha256.ToUpperInvariant())")
+    $WingetUpdated = [regex]::Replace($WingetRaw, '(?m)^(PackageVersion:\s*).+$', "`${1}$Version")
+    $WingetUpdated = [regex]::Replace($WingetUpdated, 'BuildReap-v[0-9]+\.[0-9]+\.[0-9]+-Portable', "BuildReap-v$Version-Portable")
+    $WingetUpdated = [regex]::Replace($WingetUpdated, 'download/v[0-9]+\.[0-9]+\.[0-9]+/BuildReap-v[0-9]+\.[0-9]+\.[0-9]+-win-x64-Portable\.zip', "download/v$Version/BuildReap-v$Version-win-x64-Portable.zip")
+    $WingetUpdated = [regex]::Replace($WingetUpdated, '(?m)^(    InstallerSha256:\s*)[0-9A-Fa-f]{64}\s*$', "`${1}$($ZipSha256.ToUpperInvariant())")
     [System.IO.File]::WriteAllText($WingetInstaller, $WingetUpdated, $Utf8NoBom)
-    Write-Host "[package] Updated Winget installer manifest SHA-256 (UTF-8 no BOM)."
+    Write-Host "[package] Updated Winget installer manifest version & SHA-256 (UTF-8 no BOM)."
+}
+
+foreach ($wm in @('byahmadammar.BuildReap.yaml', 'byahmadammar.BuildReap.locale.en-US.yaml')) {
+    $wmPath = Join-Path $RepoRoot "packaging\winget\$wm"
+    if (Test-Path $wmPath) {
+        $raw = Get-Content $wmPath -Raw
+        $upd = [regex]::Replace($raw, '(?m)^(PackageVersion:\s*).+$', "`${1}$Version")
+        $upd = [regex]::Replace($upd, 'releases/tag/v[0-9]+\.[0-9]+\.[0-9]+', "releases/tag/v$Version")
+        [System.IO.File]::WriteAllText($wmPath, $upd, $Utf8NoBom)
+    }
 }
 
 # ASCII + UTF-16LE PII byte scan across git working tree AND staged portable dir.
@@ -151,7 +171,7 @@ foreach ($n in $Needles) {
     $EncodedNeedles += [PSCustomObject]@{ Label = "UTF-16LE"; TextLen = $n.Length; Bytes = [System.Text.Encoding]::Unicode.GetBytes($n) }
 }
 
-$ExcludedDirs = @('.git', 'target', 'sandbox_staging', 'sandbox_results', 'release_publish_v100')
+$ExcludedDirs = @('.git', 'target', 'sandbox_staging', 'sandbox_results', 'release_publish_v100', "release_publish_v$VerTag")
 $FilesToScan = @()
 Get-ChildItem -Path $RepoRoot -Recurse -File -Force | ForEach-Object {
     $rel = $_.FullName.Substring($RepoRoot.Length).TrimStart('\', '/')

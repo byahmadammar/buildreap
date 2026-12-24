@@ -1,0 +1,82 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in BuildReap (CLI, TUI, GUI, or MCP server).
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security vulnerabilities:** Please do **not** report path-escape, TOCTOU, blocklist bypass, or MCP authorization vulnerabilities in a public issue. Report them privately via [GitHub Security Advisories](https://github.com/byahmadammar/buildreap/security/advisories/new) as described in [`SECURITY.md`](https://github.com/byahmadammar/buildreap/blob/main/SECURITY.md).
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: BuildReap Surface
+      description: Which interface were you using when the issue occurred?
+      options:
+        - Desktop GUI (buildreap gui / double-click)
+        - Interactive TUI (buildreap tui)
+        - CLI (buildreap scan / clean / keep / doctor)
+        - MCP Server (buildreap mcp)
+        - Packaging / Installer (Portable ZIP, Scoop, WinGet)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: BuildReap Version
+      description: Output of `buildreap --version` (or the release tag you downloaded).
+      placeholder: "e.g. buildreap 1.1.0"
+    validations:
+      required: true
+
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows Version & Architecture
+      description: Output of `winver` or `[System.Environment]::OSVersion.Version`.
+      placeholder: "e.g. Windows 11 24H2 (Build 26100), x64"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Describe the actual behavior versus what you expected.
+      placeholder: "When running `buildreap scan ...`, expected X but observed Y."
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Provide minimal steps (ideally inside a disposable temp folder). Redact personal usernames or private repo paths.
+      placeholder: |
+        1. Create a disposable test directory
+        2. Run `buildreap ...`
+        3. Observe error / UI state
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics & Logs (Optional)
+      description: Paste redacted output from `buildreap doctor --json`, CLI stderr, or MCP JSON-RPC error payloads.
+      render: text
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: This is not a security vulnerability (security reports go to GitHub Security Advisories).
+          required: true
+        - label: I have redacted any personal paths, usernames, or secrets from logs and screenshots.
+          required: true

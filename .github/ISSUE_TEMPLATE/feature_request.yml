@@ -1,0 +1,64 @@
+name: Feature Request
+description: Suggest a new artifact detection rule, safety enhancement, UI improvement, or CLI/MCP capability.
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        BuildReap prioritizes **zero telemetry, zero network calls, portable state, and defense-in-depth filesystem safety**. Every new `ProjectArtifact` rule requires both a sibling/parent ecosystem anchor manifest and an internal tool signature marker.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / Surface
+      description: Which part of BuildReap does this request target?
+      options:
+        - Artifact / Cache Detection Rule (buildreap-core)
+        - Safety Engine / Plans / Keep-List (buildreap-engine)
+        - Desktop GUI / Arabic RTL / Theme (buildreap-gui)
+        - CLI / TUI / Reports (buildreap-cli)
+        - MCP Server / AI Agent Tools (buildreap-mcp)
+        - Packaging / Documentation / Scripts
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: Describe the developer bloat, workflow gap, or pain point you are trying to solve.
+      placeholder: "My workspace accumulates large cache directories from <tool> that are not yet detected."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Explain how BuildReap should behave (CLI flags, UI behavior, safety class, etc.).
+    validations:
+      required: true
+
+  - type: textarea
+    id: rule_details
+    attributes:
+      label: For New Artifact Rules Only — Anchor & Marker Details (Optional)
+      description: Help verify zero false positives by specifying the rule invariants.
+      placeholder: |
+        - Target directory name(s): e.g. `.mytool-cache`
+        - Required sibling/parent anchor manifest(s): e.g. `mytool.toml`
+        - Required internal tool signature marker(s): e.g. `CACHEDIR.TAG`, `index.bin`
+        - Safe rebuild command: e.g. `mytool build`
+        - Any false-positive risks or edge cases?
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Safety Considerations & Alternatives (Optional)
+      description: Note any active-process locks, symlink/junction quirks, or alternative designs you considered.
+    validations:
+      required: false
