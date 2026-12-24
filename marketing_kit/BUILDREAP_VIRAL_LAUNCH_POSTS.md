@@ -1,186 +1,201 @@
-# BuildReap v1.0.0 — Launch Posts Kit
+# BuildReap v1.1.0 — Authentic Launch Drafts
 
-All posts are written to be authentic, technical, hype-free, and genuinely useful to engineers. Replace placeholder screenshot attachments with the 5 verified captures from `docs/screenshots/`:
-1. `buildreap-gui-dashboard.png`
-2. `buildreap-gui-ai-models.png`
-3. `buildreap-gui-dryrun-modal.png`
-4. `buildreap-gui-arabic.png`
-5. `buildreap-tui.png`
+Every technical claim and measurement below matches verified runs in this repository (`v1.1.0`, 74 rules, 56/56 tests passing, static-CRT portable Windows binary). Attach the live demo GIF (`docs/screenshots/buildreap-demo.gif`) and refreshed screenshots from `docs/screenshots/`:
+1. `docs/screenshots/buildreap-demo.gif` (13.5s live GUI tour captured from `v1.1.0`)
+2. `docs/screenshots/buildreap-gui-dashboard.png`
+3. `docs/screenshots/buildreap-gui-biggest-wins.png`
+4. `docs/screenshots/buildreap-gui-ai-models.png`
+5. `docs/screenshots/buildreap-gui-dryrun-modal.png`
+6. `docs/screenshots/buildreap-gui-arabic.png`
+7. `docs/screenshots/buildreap-tui.png`
 
 ---
 
 ## 1. `r/rust`
 
-**Title:** I built BuildReap v1.0 — a safe Rust dev-bloat & local AI model reclaimer with NTFS hardlink dedup, TOCTOU file-ID locks, junction immunity, egui GUI, ratatui TUI, and MCP server
+**Title:** BuildReap v1.1 — pure-Rust Windows dev-bloat & local AI model reclaimer with NTFS hardlink math, SHA-256 TOCTOU locks, junction immunity, egui GUI, ratatui TUI, and stdio MCP
 
 **Body:**
-Every Windows Rust dev eventually hits the moment where `C:\` hits 4 GB free and half of it is stale `target/`, `node_modules`, `.venv`, and forgotten HuggingFace/Ollama blobs.
+I built **BuildReap** in pure Rust (`x86_64-pc-windows-msvc`, static CRT, zero telemetry, single portable `.exe`) because Windows SSDs fill up fast with stale `target/`, `node_modules`, `.venv`, and forgotten local LLM blobs — and most cleaners treat deletion like a blind recursive loop.
 
-I got tired of tools that either only scan one ecosystem, report phantom logical sizes on `pnpm` hardlinks, or blindly recurse into NTFS junctions. So I wrote **BuildReap v1.0.0** in pure Rust (`x86_64-pc-windows-msvc`, static CRT, zero telemetry, single portable `.exe`).
+Engineering details `r/rust` might find interesting:
 
-Key engineering decisions I think r/rust will appreciate:
-- **Anchor + internal marker rules (58+ rules):** Never matches bare `target/`, `build/`, or `bin/` without both a sibling manifest (`Cargo.toml`, `package.json`, `*.csproj`) AND an internal tool marker (`CACHEDIR.TAG`, `.rustc_info.json`, `CMakeCache.txt`).
-- **True physical reclaim math:** Uses `GetCompressedFileSizeW` + `GetFileInformationByHandle` (`vol_serial`, `file_index`, `nNumberOfLinks`) so intra-candidate hardlinks count once and external `pnpm` store links contribute `0` to `reclaimable_bytes`.
-- **TOCTOU & SHA-256 plan binding:** Dry-run emits a canonical sorted JSON plan sealed with `plan_sha256` and Win32 file IDs + mtimes. A 1-char hash tamper returns `InvalidPlanHash`; any file swap/mtime drift returns `ToctouMismatch`.
-- **Junction escape immunity for *both* Fast Purge and Shell Recycle Bin:** Always inspects `FILE_ATTRIBUTE_REPARSE_POINT` via `FILE_FLAG_OPEN_REPARSE_POINT` and unlinks nested stubs without recursing before calling `SHFileOperationW`.
-- **Active-project shield:** Exclusive Win32 lockfile probe + Restart Manager fallback, recent Git/working-tree detection, and portable `keep_list.json` with `.corrupt.bak` recovery.
-- **4 surfaces in one binary:** `eframe`/`egui` GPU desktop GUI (with live English / العربية RTL shaping), `ratatui` TUI, `clap` CLI, and a zero-config JSON-RPC 2.0 MCP server.
+- **74 anchor + internal marker rules** (`59` project + `10` global package caches + `5` AI model caches): Never matches bare `target/`, `build/`, or `bin/` unless both a sibling manifest (`Cargo.toml`, `package.json`, `*.csproj`) and an internal tool marker (`CACHEDIR.TAG`, `.rustc_info.json`, `CMakeCache.txt`) exist. A folder like `marketing/target/q4_goals.xlsx` never matches.
+- **Physical reclaim math on NTFS:** Uses `GetCompressedFileSizeW` + `GetFileInformationByHandle` (`vol_serial`, `file_index`, `nNumberOfLinks`) so intra-candidate hardlinks count once and externally linked `pnpm` store files contribute `0` to `reclaimable_bytes`.
+- **SHA-256 dry-run plans + TOCTOU file-ID binding:** Dry-run emits a canonical sorted JSON plan sealed with `plan_sha256` plus Win32 file IDs and mtimes. A 1-character hash edit returns `InvalidPlanHash`; any file swap or mtime drift fails with `ToctouMismatch`.
+- **Junction escape immunity across both Fast Purge and Recycle Bin:** Inspects `FILE_ATTRIBUTE_REPARSE_POINT` via `FILE_FLAG_OPEN_REPARSE_POINT` and unlinks nested stubs without recursing before invoking `SHFileOperationW` (avoiding the Windows Shell Recycle Bin junction traversal footgun).
+- **Active-project shield:** Exclusive Win32 lockfile probe + Restart Manager fallback, dirty Git working-tree protection, and atomic `MoveFileExW` `keep_list.json`.
+- **What's new in v1.1.0:** GitHub Actions CI (`windows-latest`), MCP protocol version negotiation (`2024-11-05` through `2025-11-25`), **Biggest Wins** physical-bytes ranking in GUI & CLI, self-contained redacted HTML reports (`buildreap scan --html report.html --redact-paths`), dark-mode `egui 0.38` theme lock + Arabic RTL drive-badge fix, and 56/56 passing unit + adversarial tests (including `mklink /J` canary tests).
 
-All 10 adversarial tests (including real `mklink /J` canary tests for both Fast Purge and Recycle Bin) execute inside an isolated Windows Sandbox (`Networking=Disable`) before release.
-
-Repo & portable release (MIT): https://github.com/byahmadammar/buildreap
-
-Happy to answer questions about the Win32 handle checks, `egui` 0.38 RTL Arabic shaping, or hardlink accounting!
-
----
-
-## 2. `r/Windows11`
-
-**Title:** Free open-source portable tool to safely clean stale dev caches (`target/`, `node_modules`, `.venv`) AND huge HuggingFace/Ollama/LM Studio AI models — zero telemetry
-
-**Body:**
-If you do software dev or run local LLMs on Windows 11, your SSD fills up fast with build folders and 14B–70B model caches you forgot you pulled.
-
-I built **BuildReap** (MIT licensed, single portable `.exe`, no installer, no background service, zero telemetry):
-- Double-click `buildreap.exe` to open the native dark GPU dashboard — or use `buildreap tui` in Windows Terminal.
-- Defaults to **Windows Recycle Bin** (Fast Purge is explicit opt-in) with a **Dry-Run SHA-256 Simulation** modal before anything is deleted.
-- Won't touch system folders, Desktop/Documents, `.git`, source files, lockfiles, or generic folders like `marketing\target\q4_goals.xlsx`.
-- Includes an automatic **Active-Project Shield** so locked or recently edited repos stay untouched.
-- Full English / العربية (Arabic RTL) live toggle.
-
-Every release is Microsoft Defender scanned, ships with a `.sha256` checksum, and is tested inside Windows Sandbox with networking disabled.
-
-Download: https://github.com/byahmadammar/buildreap/releases/latest
-
----
-
-## 3. `r/ClaudeAI`
-
-**Title:** I gave Claude Code a safe, cryptographically locked MCP server (`buildreap`) to clean dead build artifacts & Ollama/HuggingFace bloat
-
-**Body:**
-Running `rm -rf` from an AI coding agent to free disk space is terrifying. Giving it a dedicated read-first MCP tool sealed with SHA-256 plan hashes is way better.
-
-**BuildReap v1.0** includes a zero-config stdio MCP server (`buildreap mcp`) with 3 strictly guarded tools:
-1. `scan_developer_bloat` — Read-only scan across 58+ ecosystems + HuggingFace, Ollama, LM Studio, `uv`, `pnpm`, `cargo`, `gradle`.
-2. `preview_cleanup_plan` — Read-only dry-run returning a deterministic `plan_sha256` (includes **only** `SafeStale` entries by default).
-3. `reclaim_approved_plan` — Verifies caller `plan_sha256` matches the recomputed digest and enforces `require_safe_stale_only = true`. Unconditionally rejects `LockedActive`, `PinnedKeep`, `ReviewFirst`, NTFS junctions, and blocked paths with `isError: true`.
-
-1-line setup:
-```bash
-claude mcp add buildreap -- buildreap mcp
+Install via Scoop (or grab the portable ZIP from Releases):
+```powershell
+scoop bucket add byahmadammar https://github.com/byahmadammar/scoop-bucket
+scoop install buildreap
 ```
 
-Open source (MIT), single portable Rust binary for Windows, zero telemetry:
-https://github.com/byahmadammar/buildreap
+Repo (MIT): https://github.com/byahmadammar/buildreap
+
+Happy to discuss the Win32 handle checks, `egui` 0.38 dark-mode / RTL Arabic shaping quirks, or NTFS hardlink accounting.
 
 ---
 
-## 4. `r/cursor`
+## 2. `r/windows` / `r/Windows11`
 
-**Title:** Free MCP tool for Cursor: reclaim GBs of stale `node_modules`, Rust `target/`, `.venv` & local AI models safely with SHA-256 dry-run approval
+**Title:** BuildReap v1.1 (open-source, portable): reclaim stale Rust/Node/Python build folders and huge HuggingFace/Ollama/LM Studio models safely on Windows
 
 **Body:**
-If you keep dozens of Cursor workspaces around, your SSD quietly loses 40–150 GB to dead caches. Add **BuildReap** to `mcp.json`:
+If you write code or run local LLMs on Windows 11, stale `target/`, `node_modules`, `.venv`, and old `.gguf` / HuggingFace caches quietly eat tens of gigabytes.
 
-```json
-{
-  "mcpServers": {
-    "buildreap": {
-      "command": "buildreap",
-      "args": ["mcp"]
-    }
-  }
-}
+I open-sourced **BuildReap v1.1.0** (MIT, single portable `.exe`, no installer, no background service, zero telemetry):
+
+- Double-click `buildreap.exe` for the native dark desktop dashboard, or run `buildreap tui` in Windows Terminal.
+- **Recycle Bin is the default** (permanent Fast Purge requires explicit opt-in), preceded by a **SHA-256 Dry-Run Simulation** modal and receipt log so you can restore anything from Explorer.
+- **Biggest Wins** view highlights the largest true physical space hogs (accounting for NTFS hardlinks so `pnpm` shared stores aren't double-counted).
+- Hard-blocks Windows system folders, Desktop/Documents, `.git`, source files, active/dirty Git repos, and generic folders like `marketing\target\q4_goals.xlsx`.
+- Live English / العربية (Arabic RTL) toggle built in.
+- Export a redacted HTML disk-bloat summary (`buildreap scan --html report.html --redact-paths`) or schedule an optional read-only weekly scan.
+
+Every release ships with a `.sha256` checksum and passes Microsoft Defender scan cleanly.
+
+Scoop:
+```powershell
+scoop bucket add byahmadammar https://github.com/byahmadammar/scoop-bucket
+scoop install buildreap
 ```
 
-Ask Cursor: *"Scan my dev folders for stale bloat older than 30 days and preview a cleanup plan."* It can inspect exact hardlink-deduplicated physical savings and show you the `plan_sha256` before anything is ever removed. Locked/active repos and personal folders are hard-blocked inside the Rust engine.
-
-MIT, portable Windows `.exe`: https://github.com/byahmadammar/buildreap
+Repo & Portable ZIP: https://github.com/byahmadammar/buildreap
 
 ---
 
-## 5. Hacker News (`Show HN`)
+## 3. `r/LocalLLaMA`
 
-**Title:** Show HN: BuildReap – Portable Rust dev/AI-bloat reclaimer with TOCTOU locks and MCP
+**Title:** BuildReap v1.1 — safe open-source Windows tool + MCP server to find forgotten HuggingFace, Ollama & LM Studio `.gguf` caches alongside dev build bloat
 
 **Body:**
-BuildReap is a single portable Windows Rust binary that finds and reclaims stale build artifacts (58+ rules across Rust, JS/TS, Python, .NET, JVM, C++, game engines) and local AI model caches (HuggingFace, Ollama, LM Studio).
+Between pulling 14B–70B quants in LM Studio, testing Ollama tags, and downloading HuggingFace snapshots alongside Python `.venv` folders, Windows SSDs disappear quickly — and deleting the wrong folder inside a model directory or active repo hurts.
 
-Instead of treating cleanup as a recursive delete loop, we implemented it around a few explicit invariants:
-- Both a sibling manifest and an internal tool marker are required before a directory matches (so `marketing/target/q4_goals.xlsx` never matches).
-- NTFS hardlink deduplication via `GetCompressedFileSizeW` + file index tuples so externally linked `pnpm` store entries report 0 reclaimable bytes.
-- Canonical SHA-256 dry-run plans pinned to Win32 file IDs and mtimes (`InvalidPlanHash` / `ToctouMismatch` on drift).
-- Reparse-point unlinking without recursion before *both* Fast Purge and `SHFileOperationW` Recycle Bin deletion (Windows Shell Recycle Bin has a well-known junction traversal footgun).
-- Built-in JSON-RPC 2.0 MCP server exposing `scan_developer_bloat`, `preview_cleanup_plan`, and `reclaim_approved_plan` (hard-restricted to `SafeStale`).
+I wrote **BuildReap v1.1.0** (MIT, single portable Rust binary for Windows, zero telemetry):
 
-Ships with a native `egui`/`wgpu` desktop GUI (EN + Arabic RTL), a `ratatui` TUI, CLI, and MIT source. All adversarial tests run inside Windows Sandbox with networking disabled.
+- Detects **HuggingFace `hub` caches** (`models--org--repo`), **Ollama blobs/manifests**, **LM Studio `.gguf` models**, PyTorch/Whisper caches, and **74 total dev/cache rules**.
+- Standalone `.gguf` directories outside LM Studio automatically downgrade to `ReviewFirst` instead of `SafeStale` so hand-curated weights don't get auto-selected.
+- Shows **Biggest Wins** sorted by real physical NTFS bytes, defaults to **Windows Recycle Bin** with a **SHA-256 dry-run preview**, and protects dirty Git repos and pinned `keep_list.json` folders.
+- Includes a stdio **MCP server** (`buildreap mcp`, supporting MCP `2024-11-05` through `2025-11-25`) so Claude Code, Cursor, or Antigravity can scan bloat and propose SHA-256-locked plans without ever being allowed to touch `ReviewFirst`, `LockedActive`, or blocked paths.
+
+Repo & portable release: https://github.com/byahmadammar/buildreap
+
+---
+
+## 4. Hacker News (`Show HN`)
+
+> **Launch Timing Note for Grok Bot:** Account `byahmedammar` previously hit HN's new-account `showlim` gate (`karma: 1` on Dec 21). Build a small amount of genuine technical comment karma on Rust/systems threads before submitting `Show HN`.
+
+**Title:** Show HN: BuildReap – Portable Rust dev and local AI bloat reclaimer for Windows
+
+**Body:**
+BuildReap is a single portable Windows x64 binary written in Rust (static CRT, zero telemetry, MIT) that finds and reclaims stale build artifacts (74 rules across Rust, JS/TS, Python, .NET, JVM, C++, game engines) and local AI model caches (HuggingFace, Ollama, LM Studio).
+
+Instead of walking directories and calling `remove_dir_all`, it enforces explicit filesystem invariants:
+
+- Every project rule requires both a sibling manifest (`Cargo.toml`, `package.json`, `*.csproj`) and an internal tool marker (`CACHEDIR.TAG`, `.rustc_info.json`, `BUILD_ID`), so unrelated `target/` or `build/` folders never match.
+- NTFS hardlink deduplication via `GetCompressedFileSizeW` and Win32 file index tuples (`vol_serial`, `file_index`, `nNumberOfLinks`) so externally linked `pnpm` store entries report 0 reclaimable bytes.
+- Canonical SHA-256 dry-run plans pinned to Win32 file IDs and mtimes (`InvalidPlanHash` on hash tamper, `ToctouMismatch` on post-plan drift).
+- Nested NTFS junction/reparse stubs are unlinked without recursing before both Fast Purge and `SHFileOperationW` Recycle Bin deletion.
+- Built-in stdio JSON-RPC 2.0 MCP server (`buildreap mcp`, negotiating `2024-11-05`..`2025-11-25`) where `reclaim_approved_plan` is hard-restricted to `SafeStale` entries and verified hashes.
+
+Ships with a native `egui`/`wgpu` desktop GUI (EN + Arabic RTL), `ratatui` TUI, CLI with redacted `--html` reports, and Scoop install (`scoop bucket add byahmadammar https://github.com/byahmadammar/scoop-bucket && scoop install buildreap`). All 56 tests (including 10 adversarial junction/TOCTOU/blocklist tests) run in GitHub Actions on `windows-latest`.
 
 https://github.com/byahmadammar/buildreap
 
 ---
 
-## 6. X / Twitter Thread
+## 5. X / Twitter Thread
 
 **1/5**
-I kept losing 60–100 GB on Windows to stale Rust `target/`, `node_modules`, `.venv`, and forgotten Ollama/HuggingFace models.
+Windows dev machines quietly lose tens of GBs to old Rust `target/`, `node_modules`, `.venv`, and forgotten Ollama / HuggingFace / `.gguf` caches.
 
-So I shipped **BuildReap v1.0.0** — a single portable Rust binary with a GPU GUI, `ratatui` TUI, CLI, and MCP server. Zero telemetry. MIT.
+I shipped **BuildReap v1.1.0** — a single portable Rust binary with a native GPU GUI, `ratatui` TUI, CLI, and MCP server. Zero telemetry. MIT.
 
-🧵👇 [attach `buildreap-gui-dashboard.png`]
+[attach `docs/screenshots/buildreap-demo.gif`]
 
 **2/5**
-Why not just delete `target/` and `build/`?
-Because generic disk cleaners don't understand:
-- `pnpm` hardlinks (phantom GBs!)
-- NTFS junctions escaping into personal folders
-- Active builds & dirty Git repos
-- `marketing/target/q4_goals.xlsx`
+Generic cleaners get Windows filesystems wrong:
+- `pnpm` hardlinks inflate logical sizes
+- NTFS junctions can escape even inside Windows Recycle Bin
+- Bare `target/` or `build/` rules hit real user folders
 
-BuildReap requires manifest + internal marker AND deduplicates NTFS hardlinks via Win32 file indices.
+BuildReap enforces 74 manifest+marker rules and computes real physical NTFS reclaim bytes via Win32 file indices.
+
+[attach `docs/screenshots/buildreap-gui-biggest-wins.png`]
 
 **3/5**
-Before anything is deleted, you get a deterministic **SHA-256 dry-run plan** locked to Win32 file IDs + mtimes.
+Before removing anything, BuildReap seals a canonical **SHA-256 dry-run plan** bound to Win32 file IDs + mtimes.
 
-- 1-char hash tamper -> rejected (`InvalidPlanHash`)
-- Target swapped/modified -> rejected (`ToctouMismatch`)
-- Junction trap inside `target/` -> canary survives byte-for-byte in BOTH Fast Purge and Recycle Bin.
+- 1-char hash tamper -> `InvalidPlanHash`
+- File swapped after preview -> `ToctouMismatch`
+- Nested junction trap -> canary survives byte-for-byte in BOTH Fast Purge and Recycle Bin.
 
-[attach `buildreap-gui-dryrun-modal.png`]
+[attach `docs/screenshots/buildreap-gui-dryrun-modal.png`]
 
 **4/5**
-Built for 2026 AI workflows:
-- Detects HuggingFace, Ollama & LM Studio `.gguf` caches
-- 1-line MCP server for Claude Code, Antigravity, Cursor & Codex:
-  `claude mcp add buildreap -- buildreap mcp`
-- MCP server hard-blocks `LockedActive`, `PinnedKeep`, `ReviewFirst` & blocked paths.
+New in `v1.1.0`:
+- **Biggest Wins** physical-bytes ranking in GUI & CLI
+- Redacted dark-mode HTML reports (`buildreap scan --html report.html --redact-paths`)
+- MCP version negotiation (`2024-11-05` .. `2025-11-25`) for Claude Code, Cursor & Antigravity
+- Live English / العربية RTL toggle + unclipped `ratatui` TUI
 
-[attach `buildreap-gui-ai-models.png`]
+[attach `docs/screenshots/buildreap-gui-arabic.png` + `docs/screenshots/buildreap-tui.png`]
 
 **5/5**
-Plus full live **English / العربية (Arabic RTL)** GUI toggle and a crisp `ratatui` TUI.
+Install in 2 lines with Scoop or grab the Defender-scanned portable ZIP:
 
-Download the Defender-scanned portable release + SHA-256 checksum:
-https://github.com/byahmadammar/buildreap
+```powershell
+scoop bucket add byahmadammar https://github.com/byahmadammar/scoop-bucket
+scoop install buildreap
+```
 
-[attach `buildreap-gui-arabic.png` + `buildreap-tui.png`]
+Source & release: https://github.com/byahmadammar/buildreap
 
 ---
 
-## 7. LinkedIn Post
+## 6. LinkedIn Post
 
-Most developer disk cleaners were built before local LLMs, `pnpm` hardlinks, and AI coding agents.
+Developer machines on Windows accumulate massive amounts of stale disk bloat across Rust `target/`, `node_modules`, Python `.venv`, `.NET` builds, and local LLM caches (HuggingFace, Ollama, LM Studio).
 
-Today I'm open-sourcing **BuildReap v1.0.0** (MIT) — a single portable Windows executable written in pure Rust that reclaims tens of gigabytes of stale build artifacts and local AI model caches without risking your source code or active projects.
+I just released **BuildReap v1.1.0** (MIT) — a single portable Windows executable written in pure Rust, engineered around strict filesystem safety invariants:
 
-What makes it different:
-• **58+ verified rules** requiring both a project manifest and an internal tool marker (zero false positives on generic `build/` or `target/` folders)
-• **Local AI bloat detection** for HuggingFace, Ollama, and LM Studio caches
-• **True physical NTFS savings** using hardlink deduplication (`GetCompressedFileSizeW` + Win32 file indices)
-• **Cryptographic safety**: SHA-256 dry-run plans, TOCTOU file-ID verification, immutable blocklists, and NTFS junction escape immunity for both Fast Purge and Recycle Bin
-• **Four interfaces in one binary**: native GPU desktop GUI (English & العربية RTL), interactive `ratatui` TUI, scriptable CLI, and a strictly guarded **MCP server** for Claude Code, Cursor, Antigravity, and Codex
-• **Zero telemetry, zero network calls**, verified inside an isolated Windows Sandbox with networking disabled
+- **74 verified artifact and AI cache rules** requiring both a project manifest and an internal tool marker (zero false positives on unrelated `target/` or `build/` folders)
+- **True physical NTFS savings** using hardlink deduplication (`GetCompressedFileSizeW` + Win32 file index tuples)
+- **Cryptographic dry-run plans** (`SHA-256`), Win32 TOCTOU file-ID locks, immutable system/Git/source blocklists, and NTFS junction escape immunity across both Fast Purge and Windows Recycle Bin
+- **Biggest Wins ranking & shareable redacted HTML reports** (`buildreap scan --html report.html --redact-paths`)
+- **Four surfaces in one binary:** native GPU desktop GUI (English & Arabic RTL), interactive `ratatui` TUI, CLI, and a guarded stdio MCP server for Claude Code, Cursor, and Antigravity
+- **Zero telemetry, zero network calls**, with automated Windows CI and 56 passing unit + adversarial tests
 
-Explore the code & portable release: https://github.com/byahmadammar/buildreap
+Explore the repository and portable release: https://github.com/byahmadammar/buildreap
 
-#Rust #OpenSource #Windows #DeveloperTools #MCP #AI #CyberSecurity
+#Rust #OpenSource #Windows #DeveloperTools #MCP #LocalLLM #SystemsProgramming
+
+---
+
+## 7. Arabic Developer Community Post (منشور لمجتمعات المطورين العرب)
+
+أطلقت اليوم الإصدار **`v1.1.0`** من أداة **BuildReap** — أداة مفتوحة المصدر (`MIT`) ومحمولة في ملف واحد لنظام Windows مكتوبة بالكامل بلغة `Rust` لتنظيف مخلفات البناء ونماذج الذكاء الاصطناعي المحلية بأمان.
+
+**المشكلة:**
+مع مشاريع `Rust` (`target/`) و`Node.js` (`node_modules`) و`Python` (`.venv`) وتجربة نماذج `Ollama` و`HuggingFace` و`LM Studio`، تضيع عشرات الجيجابايت على قرص Windows — ومعظم أدوات التنظيف التقليدية لا تفرّق بين المساحة المنطقية والروابط الصلبة (`pnpm hardlinks`) أو تغامر بتتبع `NTFS Junctions` وحذف ملفات حقيقية.
+
+**كيف تحل BuildReap المشكلة:**
+- **74 قاعدة فحص موثّقة:** لا تطابق أي مجلد إلا بوجود ملف المشروع (`Cargo.toml` أو `package.json`) مع علامة داخلية للأداة مثل `CACHEDIR.TAG`.
+- **حساب المساحة الفيزيائية الفعلية على NTFS:** استبعاد الروابط الصلبة المشتركة (`hardlinks`) لمعرفة الجيجابايت الحقيقية التي ستعود للقرص.
+- **حماية المشاريع النشطة:** حماية مستودعات `Git` غير المحفوظة (`dirty`) والملفات المقفلة والمسارات المثبتة في `keep_list.json`.
+- **أمان قبل أي حذف:** معاينة جافة (`Dry-Run`) موقّعة بـ `SHA-256` مع ربط `TOCTOU`، والنقل الافتراضي إلى `Recycle Bin` مع دليل استرجاع واضح.
+- **4 واجهات في ملف واحد:** واجهة رسومية بوضع عربي (`RTL`) وإنجليزي فوري، وواجهة `TUI` في الطرفية، وأوامر `CLI` مع تقرير `--html` قابل للمشاركة، وخادم `MCP` لوكلاء البرمجة (`Claude Code` و`Cursor` و`Antigravity`).
+- **ميزة `Biggest Wins` (أكبر المكاسب):** ترتّب أكبر المجلدات استهلاكًا للمساحة الفعلية بضغطة واحدة.
+
+التثبيت بسطرين عبر `Scoop` أو تحميل النسخة المحمولة مباشرة:
+```powershell
+scoop bucket add byahmadammar https://github.com/byahmadammar/scoop-bucket
+scoop install buildreap
+```
+
+المشروع والكود المفتوح على GitHub:
+https://github.com/byahmadammar/buildreap

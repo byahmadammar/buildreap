@@ -1,18 +1,18 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: byahmadammar.BuildReap
-PackageVersion: 1.0.0
+PackageVersion: 1.1.0
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
-  - RelativeFilePath: BuildReap-v1.0.0-Portable\buildreap.exe
+  - RelativeFilePath: BuildReap-v1.1.0-Portable\buildreap.exe
     PortableCommandAlias: buildreap
 UpgradeBehavior: install
 Commands:
   - buildreap
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/byahmadammar/buildreap/releases/download/v1.0.0/BuildReap-v1.0.0-win-x64-Portable.zip
-    InstallerSha256: D997927A6E067E2B49C254FC37DD58E294C78FC42E98C6C8C296B965B1D5AB41
+    InstallerUrl: https://github.com/byahmadammar/buildreap/releases/download/v1.1.0/BuildReap-v1.1.0-win-x64-Portable.zip
+    InstallerSha256: 79CD3F2E51F46B3C528813375700CEA206B290C7540034EE6E50BF0C74EF83BC
 ManifestType: installer
 ManifestVersion: 1.6.0

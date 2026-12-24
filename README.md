@@ -2,44 +2,52 @@
 
 # BuildReap
 
-**Reclaim tens of gigabytes of dead Rust `target/`, `node_modules`, Python `.venv`, `.NET`, and local AI model bloat — with mathematical safety guarantees.**
+**Reclaim GBs of stale Rust, Node, Python, .NET, and local AI model bloat in seconds — without touching dirty Git repos.**
 
-A single portable Windows binary (`buildreap.exe`) with a native GPU desktop app, interactive `ratatui` TUI, scriptable CLI, and zero-config **MCP server** for AI coding agents.
+A single portable Windows x64 binary (`buildreap.exe`) combining a native GPU desktop app, interactive `ratatui` TUI, scriptable CLI, and stdio **MCP server** for AI coding agents.
 
-[![Version](https://img.shields.io/badge/release-v1.0.0-10B981?style=for-the-badge)](https://github.com/byahmadammar/buildreap/releases/latest)
+[![CI](https://github.com/byahmadammar/buildreap/actions/workflows/ci.yml/badge.svg)](https://github.com/byahmadammar/buildreap/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/badge/release-v1.1.0-10B981?style=for-the-badge)](https://github.com/byahmadammar/buildreap/releases/latest)
 [![Platform](https://img.shields.io/badge/Windows-x64_Portable-0EA5E9?style=for-the-badge)](https://github.com/byahmadammar/buildreap/releases/latest)
 [![Built with Rust](https://img.shields.io/badge/Rust-100%25_Native-DEA584?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![MCP Ready](https://img.shields.io/badge/MCP-Claude_%7C_Cursor_%7C_Codex-6366F1?style=for-the-badge)](#mcp-server-setup-1-line)
+[![MCP Ready](https://img.shields.io/badge/MCP-Claude_%7C_Cursor_%7C_Antigravity-6366F1?style=for-the-badge)](#mcp-server-setup)
 [![Zero Telemetry](https://img.shields.io/badge/Telemetry-Zero-059669?style=for-the-badge)](SECURITY.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](LICENSE)
 
-[**Download v1.0.0 Portable**](https://github.com/byahmadammar/buildreap/releases/latest) · [**Security Model**](SECURITY.md) · [**MCP Setup**](#mcp-server-setup-1-line) · [**Quick Start**](#30-second-quick-start)
+[**Download v1.1.0 Portable**](https://github.com/byahmadammar/buildreap/releases/latest) · [**Quick Start**](#quick-start) · [**MCP Setup**](#mcp-server-setup) · [**Security Model**](SECURITY.md) · [**النسخة العربية**](#النظرة-السريعة-بالعربية)
+
+<br>
+
+![BuildReap v1.1.0 live demo showing Biggest Wins, AI models, Shielded projects, SHA-256 dry-run modal, and Arabic RTL](docs/screenshots/buildreap-demo.gif)
 
 </div>
 
 ---
 
-## Why Developers Switch to BuildReap
+## Why BuildReap Exists
 
-Generic disk cleaners count logical file sizes, break active builds, follow NTFS junctions into personal folders, and have zero clue about local LLM caches. **BuildReap is engineered like a security boundary around your filesystem:**
+Most disk cleaners count logical file sizes, ignore `pnpm` hardlinks, traverse NTFS junctions into personal folders, and miss local LLM caches completely. BuildReap enforces explicit filesystem invariants before deleting a single byte:
 
-- **58+ Verified Artifact Rules** — Requires *both* a sibling manifest (`Cargo.toml`, `package.json`, `pyproject.toml`, `*.csproj`) *and* an internal tool marker (`CACHEDIR.TAG`, `.rustc_info.json`, `CMakeCache.txt`). Your `marketing/target/q4_goals.xlsx` and `photos/build/house.jpg` are **never** touched.
-- **2026 AI & Agent Bloat Detector** — Discovers forgotten HuggingFace `hub` caches, Ollama blobs & manifests, LM Studio `.gguf` models, PyTorch/Whisper caches, and stale package caches (`uv`, `pip`, `pnpm`, `cargo`, `nuget`, `gradle`).
-- **True Physical Disk Savings (NTFS Hardlink-Aware)** — Uses `GetCompressedFileSizeW` + Win32 file indices to deduplicate `pnpm` stores and hardlinked artifacts so you see **actual bytes freed**, not phantom logical sums.
-- **Active-Project Shield** — Locks projects with open Win32 handles, running toolchains, recent Git/source edits, or user-pinned `keep_list.json` entries.
-- **Cryptographic Dry-Run Plans (`SHA-256`) + TOCTOU Lock** — Preview exact items, verify the canonical `plan_sha256` hash, and bind execution to Win32 file IDs and mtimes.
-- **NTFS Junction & Symlink Escape Immunity** — Both **Fast Purge** and **Windows Recycle Bin** mode unlink nested reparse stubs safely without ever recursing outside the target.
-- **Native GPU Dashboard + TUI + Arabic RTL** — Double-click `buildreap.exe` for the modern dark slate/emerald desktop GUI with live English / العربية toggle, or run `buildreap tui` in your terminal.
-- **Zero-Config MCP Server** — Let Claude Code, Antigravity, Cursor, or Codex scan your bloat and propose safe `SHA-256`-bound cleanup plans directly over stdio JSON-RPC.
+- **74 Verified Artifact & Cache Rules** (`59` project rules + `10` global package caches + `5` local AI model caches). Every project rule requires *both* a sibling manifest (`Cargo.toml`, `package.json`, `pyproject.toml`, `*.csproj`) *and* an internal tool marker (`CACHEDIR.TAG`, `.rustc_info.json`, `CMakeCache.txt`, `BUILD_ID`). Decoy folders like `marketing/target/q4_goals.xlsx` never match.
+- **Local AI Model & Package Cache Inspector** — Detects stale HuggingFace `hub` models, Ollama blobs and manifests, LM Studio `.gguf` directories, PyTorch/Whisper caches, and `uv`, `pip`, `npm`, `pnpm`, `yarn`, `cargo`, `nuget`, `gradle`, and `ms-playwright` caches. Standalone un-anchored `.gguf` folders default to `ReviewFirst`.
+- **True Physical Reclaim Math (NTFS Hardlink-Aware)** — Uses Win32 `GetCompressedFileSizeW` and `GetFileInformationByHandle` (`vol_serial`, `file_index`, `nNumberOfLinks`) so intra-candidate hardlinks count once and externally shared `pnpm` store links contribute `0` to `reclaimable_bytes`.
+- **Active-Project Shield** — Protects dirty or recently edited Git repositories, folders with open Win32 file locks (`dwShareMode = 0` + Restart Manager lookup), lockless `.venv` folders (`ReviewFirst`), and user-pinned paths in portable `data/keep_list.json`.
+- **SHA-256 Dry-Run Plans & TOCTOU Locks** — Preview exact targets with a canonical `plan_sha256` digest pinned to Win32 file IDs and modification timestamps. A 1-character hash edit returns `InvalidPlanHash`; any file swap or mtime drift returns `ToctouMismatch`.
+- **NTFS Junction Escape Immunity (Fast Purge & Recycle Bin)** — Unlinks nested reparse stubs via `FILE_FLAG_OPEN_REPARSE_POINT` without recursing before *both* Fast Purge and `SHFileOperationW` Recycle Bin moves.
+- **Biggest Wins & Shareable HTML Reports (v1.1.0)** — Rank your largest physical space wins in the GUI or CLI, or export a self-contained dark-mode HTML report via `buildreap scan --html report.html --redact-paths`.
+- **4 Surfaces + Live Arabic RTL** — Native `eframe`/`egui` GPU desktop GUI (live English / العربية toggle), `ratatui` TUI, `clap` CLI, and stdio JSON-RPC 2.0 MCP server (`2024-11-05` through `2025-11-25` protocol negotiation).
 
 ---
 
-## Real Screenshots (Captured in Windows Sandbox)
+## Live Screenshots (Captured from Compiled `v1.1.0` Binary)
 
-### Desktop GUI — Dark Slate/Emerald Dashboard
+### Desktop GUI — Dark Slate Dashboard (`2.38 GiB` Safe Reclaimable)
 ![BuildReap Desktop GUI Dashboard](docs/screenshots/buildreap-gui-dashboard.png)
 
-### AI Models & Global Caches Tab (HuggingFace, Ollama, LM Studio)
+### Biggest Wins View (Physical Reclaim Ranking & Share `%`)
+![BuildReap Biggest Wins Physical Bytes View](docs/screenshots/buildreap-gui-biggest-wins.png)
+
+### AI Models & Global Caches (HuggingFace, Ollama, LM Studio)
 ![BuildReap AI Models and Caches](docs/screenshots/buildreap-gui-ai-models.png)
 
 ### Cryptographic SHA-256 Dry-Run Simulation Modal
@@ -53,71 +61,84 @@ Generic disk cleaners count logical file sizes, break active builds, follow NTFS
 
 ---
 
-## How BuildReap Compares
+## Comparison
 
-| Capability | BuildReap v1.0 | `cargo-sweep` | `npkill` | `kondo` | TreeSize |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| Multi-ecosystem (58+ rules: Rust, JS, Python, .NET, JVM, C++, Unity, Unreal, Godot) | ✅ | Rust only | JS only | ✅ | Manual |
-| AI model cache detection (HuggingFace, Ollama, LM Studio) | ✅ | ❌ | ❌ | ❌ | ❌ |
-| NTFS hardlink & `pnpm` deduplicated reclaim math | ✅ | ❌ | ❌ | ❌ | Partial |
-| Active-project shield (Win32 locks, dirty Git, pinned keep list) | ✅ | ❌ | ❌ | ❌ | ❌ |
-| SHA-256 dry-run plans & TOCTOU file-ID lock | ✅ | ❌ | ❌ | ❌ | ❌ |
-| NTFS junction escape immunity (Fast Purge **and** Recycle Bin) | ✅ | Partial | ❌ | Partial | Manual |
-| Native GPU GUI + Interactive TUI + CLI + Bilingual EN/AR | ✅ | CLI | TUI | CLI/GUI | GUI |
-| Built-in MCP server for AI coding agents | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Zero telemetry, single portable static-CRT `.exe` | ✅ | ✅ | Node req. | ✅ | Installer |
+| Capability | BuildReap `v1.1.0` | `cargo-sweep` | `npkill` | `kondo` |
+| --- | :---: | :---: | :---: | :---: |
+| Multi-ecosystem rules | ✅ 74 rules | Rust only | JS/Node only | ✅ Multi-ecosystem |
+| Local AI model caches (HuggingFace, Ollama, LM Studio) | ✅ | ❌ | ❌ | ❌ |
+| NTFS hardlink & `pnpm` physical reclaim math | ✅ Verified | ❌ | ❌ | Not verified* |
+| Active-project shield (Win32 locks, dirty Git, keep-list) | ✅ Verified | ❌ | ❌ | ❌ |
+| SHA-256 dry-run plans & TOCTOU file-ID lock | ✅ Verified | ❌ | ❌ | ❌ |
+| NTFS junction immunity across Recycle Bin & Fast Purge | ✅ Verified | Not verified* | Not verified* | Not verified* |
+| Desktop GUI + TUI + CLI + Shareable HTML report | ✅ + Arabic RTL | CLI only | TUI only | CLI + GUI |
+| Built-in stdio MCP server for AI coding agents | ✅ | ❌ | ❌ | ❌ |
+| Head-to-head speed benchmark | Measured in-repo (`28–69 ms` on fixture) | Not measured* | Not measured* | Not measured* |
+
+*\*Cells marked `Not verified` or `Not measured` were not benchmarked or audited live in this repository; capability summaries reflect each project's documented scope.*
 
 ---
 
-## 30-Second Quick Start
+## Quick Start
 
-### Install
-- **Portable ZIP** — Download `BuildReap-v1.0.0-win-x64-Portable.zip` from [Releases](https://github.com/byahmadammar/buildreap/releases/latest), unzip anywhere, and double-click `buildreap.exe`.
-- **Scoop** (Official Bucket — automatic `SHA-256` verification & persistent `data\`):
-  ```powershell
-  scoop bucket add byahmadammar https://github.com/byahmadammar/scoop-bucket
-  scoop install buildreap
-  ```
-- **WinGet** (manifests included in [`packaging/winget/`](packaging/winget/)):
-  ```powershell
-  winget install --manifest .\packaging\winget\
-  ```
+### Install on Windows (x64)
+
+**Scoop** (recommended — automatic SHA-256 verification and persistent `data\`):
+```powershell
+scoop bucket add byahmadammar https://github.com/byahmadammar/scoop-bucket
+scoop install buildreap
+```
+
+**Portable ZIP** — Download `BuildReap-v1.1.0-win-x64-Portable.zip` from [Releases](https://github.com/byahmadammar/buildreap/releases/latest), verify the `.sha256` sidecar, unzip anywhere, and double-click `buildreap.exe`.
+
+**WinGet** (local manifests included in [`packaging/winget/`](packaging/winget/); see [`SUBMISSION_CHECKLIST.md`](packaging/winget/SUBMISSION_CHECKLIST.md)):
+```powershell
+winget install --manifest .\packaging\winget\
+```
 
 ### Common Commands
+
 ```powershell
-# Launch the native GPU desktop dashboard (or just double-click buildreap.exe!)
+# Launch the native GPU desktop app (or double-click buildreap.exe)
 buildreap gui
 
 # Launch the interactive terminal UI
-buildreap tui C:\Projects --older-than 14d --include-ai-caches
+buildreap tui D:\Projects --older-than 14d
 
-# Read-only JSON scan report (safe to pipe into scripts)
-buildreap scan C:\Projects --older-than 30d --include-ai-caches --json
+# Read-only scan with Biggest Wins summary + shareable redacted HTML report
+buildreap scan D:\Projects --older-than 14d --html bloat-report.html --redact-paths
 
-# Generate a cryptographic SHA-256 dry-run plan without deleting anything
-buildreap clean C:\Projects --older-than 14d --dry-run --out-plan plan.json
+# Machine-readable JSON or CSV scan report
+buildreap scan D:\Projects --older-than 30d --json
+
+# Preview a cryptographic SHA-256 dry-run plan (deletes 0 files)
+buildreap clean D:\Projects --older-than 14d --dry-run --out-plan plan.json
 
 # Execute an approved plan to the Windows Recycle Bin (default safe mode)
 buildreap clean --plan plan.json --recycle
 
-# Fast parallel purge (explicit opt-in)
+# Fast parallel permanent purge (explicit opt-in)
 buildreap clean --plan plan.json --purge
 
 # Protect a project forever in portable data/keep_list.json
-buildreap keep add C:\Projects\mission-critical --note "active prod release"
+buildreap keep add D:\Projects\mission-critical --note "active release"
 
-# Inspect system health, drives, rule count, AI caches, and MCP config
+# Print diagnostics, drives, rule count (74), AI cache roots, and MCP snippet
 buildreap doctor
 ```
 
+- **Recovering cleaned items:** Every `--recycle` run moves targets to the Windows Recycle Bin and writes a receipt in `data/receipts/`. Follow [`docs/RECYCLE_BIN_RESTORE.md`](docs/RECYCLE_BIN_RESTORE.md) to inspect receipts or restore folders.
+- **Optional read-only weekly scan:** Register a least-privilege Windows Scheduled Task that only runs `buildreap scan --json` (zero deletion flags) using [`scripts/register_readonly_weekly_scan.ps1`](scripts/register_readonly_weekly_scan.ps1).
+
 ---
 
-## MCP Server Setup (1-Line)
+## MCP Server Setup
 
-BuildReap speaks standard **MCP JSON-RPC 2.0 over stdio** (auto-detecting both newline-delimited JSON and `Content-Length` framing) with three strictly guarded tools:
-1. `scan_developer_bloat` — Read-only scan returning ecosystem breakdown, hardlink-deduped reclaimable bytes, and safety classes.
-2. `preview_cleanup_plan` — Read-only dry-run returning a deterministic `plan_sha256` (includes **only** `SafeStale` items by default).
-3. `reclaim_approved_plan` — Executes **only** if `plan_sha256` matches both your argument and the recomputed digest; unconditionally rejects `LockedActive`, `PinnedKeep`, `ReviewFirst`, reparse escapes, and blocked paths.
+`buildreap mcp` runs a stdio JSON-RPC 2.0 MCP server (auto-detecting newline and `Content-Length` framing, 16 MiB cap, negotiating protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`) exposing three guarded tools:
+
+1. `scan_developer_bloat` — Read-only scan returning hardlink-deduped physical reclaimable bytes and safety classes.
+2. `preview_cleanup_plan` — Read-only dry-run returning a deterministic `plan_sha256` containing `SafeStale` items only.
+3. `reclaim_approved_plan` — Verifies caller `plan_sha256` against the recomputed digest and rejects `LockedActive`, `PinnedKeep`, `ReviewFirst`, reparse escapes, and blocked paths.
 
 ### Claude Code
 ```bash
@@ -136,31 +157,21 @@ claude mcp add buildreap -- buildreap mcp
 }
 ```
 
-### OpenAI Codex CLI
-```toml
-[mcp_servers.buildreap]
-command = "buildreap"
-args = ["mcp"]
-```
-
 ---
 
-## Security Architecture
+## Security & Verification
 
-Every release is built offline-clean with static CRT (`+crt-static`) and `--remap-path-prefix` (zero leaked build-machine paths), then verified inside an isolated **Windows Sandbox** (`Networking=Disable`, `ClipboardRedirection=Disable`) against the 10-test adversarial suite in [`tests/adversarial_suite.rs`](tests/adversarial_suite.rs):
+Every build compiles offline-clean with static CRT (`+crt-static`) and `--remap-path-prefix` (zero leaked build paths), audited across `340` transitive crates with `0` copyleft licenses. All `56` automated workspace and adversarial tests ([`tests/adversarial_suite.rs`](tests/adversarial_suite.rs)) verify:
 
-1. NTFS junction escape canary survives `FastPurge` byte-for-byte
-2. NTFS junction escape canary survives `RecycleBin` byte-for-byte
-3. 1-char `plan_sha256` tamper (`InvalidPlanHash`) and post-plan mtime swap (`ToctouMismatch`) rejected
-4. Immutable blocklist rejects drive roots, OS folders, `%USERPROFILE%`, `.git`, source files, and lockfiles
-5. False-positive immunity for bare `target/`, `build/`, and `bin/` directories
-6. NTFS hardlink deduplication accuracy (intra-candidate & cross-dir `pnpm` store)
-7. Active-project shield (`LockedActive`, dirty Git, bare `.venv` -> `ReviewFirst`, `PinnedKeep`)
-8. MCP JSON-RPC roundtrip + adversarial hash/safety/blocklist rejection
-9. Corrupted `keep_list.json` resilience with automatic `.corrupt.bak` recovery
-10. Graceful empty and nonexistent scan root handling
+1. NTFS junction escape canaries survive both `FastPurge` and `RecycleBin` byte-for-byte
+2. 1-character `plan_sha256` tampering (`InvalidPlanHash`) and post-plan mtime swaps (`ToctouMismatch`) fail closed
+3. Immutable blocklist rejects drive roots, OS folders, `%USERPROFILE%`, `.git`, source files, lockfiles, ADS `:`, and non-cache `AppData` paths
+4. Bare `target/`, `build/`, and `bin/` directories never match without sibling manifest + internal marker
+5. NTFS hardlink deduplication excludes external `pnpm` store links from `reclaimable_bytes`
+6. Active-project shield protects dirty Git repos, exclusive Win32 locks, lockless `.venv`, and `keep_list.json` pins
+7. Live stdio MCP protocol negotiation and adversarial plan rejection
 
-Read the full security specification in [`SECURITY.md`](SECURITY.md).
+See [`SECURITY.md`](SECURITY.md), [`CHANGELOG.md`](CHANGELOG.md), and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ---
 
@@ -169,17 +180,47 @@ Read the full security specification in [`SECURITY.md`](SECURITY.md).
 Requires Rust stable (`x86_64-pc-windows-msvc`):
 
 ```powershell
-# Format, clippy (-D warnings), license audit, release build, and --no-run test compile
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 .\scripts\build_release.ps1
-
-# Stage portable package, compute SHA-256, update manifests, PII scan, Defender scan
 .\scripts\package_portable.ps1
-
-# (Optional) Run full isolated Windows Sandbox verification + screenshot tour
-.\sandbox\run_sandbox_host.ps1
 ```
 
-> **Note:** BuildReap's verification scripts never execute destructive cleanup tests against your host machine. All test binaries are compiled with `--no-run` on the host and executed strictly inside Windows Sandbox.
+---
+
+## النظرة السريعة بالعربية
+
+<div dir="rtl">
+
+أداة **BuildReap** هي ملف تنفيذي واحد محمول لنظام Windows (`buildreap.exe`) مكتوب بلغة Rust بدون تثبيت وبدون Telemetry (تتبع)، لاسترداد المساحة من مخلفات البناء ونماذج الذكاء الاصطناعي المحلية بأمان صارم.
+
+### أبرز المزايا
+- **74 قاعدة تحقق موثّقة:** لا يطابق أي مجلد `target/` أو `build/` عشوائي إلا بوجود ملف المشروع (`Cargo.toml` أو `package.json`) مع علامة داخلية مثل `CACHEDIR.TAG`، فتبقى مجلداتك الشخصية محمية تمامًا.
+- **كشف مخلفات نماذج الذكاء الاصطناعي:** يفحص كاش `HuggingFace` و`Ollama` و`LM Studio` (`*.gguf`) إلى جانب `cargo` و`pnpm` و`uv` و`pip` و`gradle`.
+- **حساب المساحة الفعلي على NTFS:** يحسب المساحة القابلة للاسترداد فعليًا عبر Win32 APIs مع استبعاد الروابط الصلبة (`hardlinks`) المشتركة مع `pnpm`.
+- **حماية المشاريع النشطة والـ Git:** يمنع المساس بالمستودعات التي تحتوي تعديلات غير محفوظة (`dirty Git`) أو ملفات مقفلة أو مسارات مثبتة في `keep_list.json`.
+- **أمان قبل الحذف:** الوضع الافتراضي ينقل الملفات إلى Windows Recycle Bin (سلة المحذوفات) بعد معاينة خطة موقّعة بـ `SHA-256` مع حماية ضد هروب NTFS Junctions. راجع [`docs/RECYCLE_BIN_RESTORE.md`](docs/RECYCLE_BIN_RESTORE.md) للاسترجاع السريع.
+- **4 واجهات في ملف واحد:** واجهة رسومية تدعم العربية (`RTL`) والإنجليزية فورًا، وواجهة طرفية (`TUI`)، وأوامر `CLI` مع تقرير `--html`، وخادم `MCP` لوكلاء البرمجة.
+
+### التثبيت والتشغيل السريع
+
+</div>
+
+```powershell
+# التثبيت عبر Scoop
+scoop bucket add byahmadammar https://github.com/byahmadammar/scoop-bucket
+scoop install buildreap
+
+# فتح الواجهة الرسومية مباشرة باللغة العربية
+buildreap gui --arabic
+
+# فحص آمن للقراءة فقط مع توليد تقرير HTML خالٍ من مساراتك الشخصية
+buildreap scan D:\Projects --older-than 14d --html report.html --redact-paths
+
+# معاينة خطة التنظيف بـ SHA-256 بدون حذف أي ملف
+buildreap clean D:\Projects --older-than 14d --dry-run --out-plan plan.json
+```
 
 ---
 
