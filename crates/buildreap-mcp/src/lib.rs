@@ -12,7 +12,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 const SERVER_NAME: &str = "buildreap";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -148,19 +150,22 @@ pub fn handle_mcp_jsonrpc_message(raw_json: &str, data_dir: Option<&Path>) -> Op
     let params = obj.get("params");
 
     let response = match method {
-        "initialize" => jsonrpc_result(
-            req_id,
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": SERVER_NAME,
-                    "version": SERVER_VERSION
-                }
-            }),
-        ),
+        "initialize" => {
+            let negotiated_version = negotiate_protocol_version(params);
+            jsonrpc_result(
+                req_id,
+                json!({
+                    "protocolVersion": negotiated_version,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "version": SERVER_VERSION
+                    }
+                }),
+            )
+        }
         "ping" => jsonrpc_result(req_id, json!({})),
         "tools/list" => jsonrpc_result(req_id, tools_list_payload()),
         "tools/call" => handle_tools_call(req_id, params, data_dir),
@@ -172,6 +177,19 @@ pub fn handle_mcp_jsonrpc_message(raw_json: &str, data_dir: Option<&Path>) -> Op
     };
 
     Some(response)
+}
+
+fn negotiate_protocol_version(params: Option<&Value>) -> &'static str {
+    params
+        .and_then(|p| p.get("protocolVersion"))
+        .and_then(Value::as_str)
+        .and_then(|requested| {
+            SUPPORTED_PROTOCOL_VERSIONS
+                .iter()
+                .copied()
+                .find(|&supported| supported == requested)
+        })
+        .unwrap_or(LATEST_PROTOCOL_VERSION)
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -590,10 +608,9 @@ fn parse_cleanup_mode(
 
 fn normalize_path_key(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('/', "\\");
-    let stripped = raw
-        .strip_prefix(r"\\?\UNC\")
+    let stripped = strip_ascii_prefix_ignore_case(&raw, r"\\?\unc\")
         .map(|s| format!(r"\\{}", s))
-        .or_else(|| raw.strip_prefix(r"\\?\").map(|s| s.to_string()))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
         .unwrap_or(raw);
     let trimmed = stripped.trim_end_matches('\\');
     if cfg!(windows) {
@@ -658,11 +675,9 @@ fn validate_save_plan_path(raw: &str, data_dir: Option<&Path>) -> Result<PathBuf
             "rejected 'save_plan_path': Win32 device namespace paths are forbidden".to_string(),
         );
     }
-    let stripped = unified
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| unified.strip_prefix(r"\\?\unc\"))
+    let stripped = strip_ascii_prefix_ignore_case(&unified, r"\\?\unc\")
         .map(|s| format!(r"\\{}", s))
-        .or_else(|| unified.strip_prefix(r"\\?\").map(|s| s.to_string()))
+        .or_else(|| unified.strip_prefix(r"\\?\").map(str::to_string))
         .unwrap_or(unified);
 
     let path = PathBuf::from(&stripped);
@@ -1169,5 +1184,84 @@ mod tests {
         // Second write to the exact same path must be rejected (no overwrite).
         assert!(write_plan_exclusively(&plan, &validated).is_err());
         assert!(validate_save_plan_path(&plan_in_data.to_string_lossy(), Some(&data_dir)).is_err());
+    }
+
+    #[test]
+    fn initialize_negotiates_supported_protocol_versions() {
+        for expected in SUPPORTED_PROTOCOL_VERSIONS {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": expected,
+                    "capabilities": {},
+                    "clientInfo": { "name": "test-client", "version": "1.0" }
+                }
+            })
+            .to_string();
+            let raw = handle_mcp_jsonrpc_message(&req, None).expect("initialize response");
+            let resp: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(resp["result"]["protocolVersion"], *expected);
+            assert_eq!(resp["result"]["serverInfo"]["name"], SERVER_NAME);
+            assert_eq!(resp["result"]["serverInfo"]["version"], SERVER_VERSION);
+        }
+    }
+
+    #[test]
+    fn initialize_falls_back_to_latest_on_unknown_or_missing_version() {
+        let cases = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": { "protocolVersion": "2099-01-01" }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize",
+                "params": {}
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "initialize"
+            }),
+        ];
+
+        for req in cases {
+            let raw =
+                handle_mcp_jsonrpc_message(&req.to_string(), None).expect("initialize response");
+            let resp: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(resp["result"]["protocolVersion"], LATEST_PROTOCOL_VERSION);
+        }
+    }
+
+    #[test]
+    fn handles_mixed_case_unc_prefix_in_validation_and_normalization() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+
+        assert_eq!(
+            normalize_path_key(Path::new(r"\\?\Unc\server\share\proj\target\")),
+            r"\\server\share\proj\target"
+        );
+        assert_eq!(
+            normalize_path_key(Path::new(r"\\?\UNC\server\share\proj\target")),
+            normalize_path_key(Path::new(r"\\?\unc\server\share\proj\target"))
+        );
+
+        let err =
+            validate_save_plan_path(r"\\?\Unc\server\share\Windows\plan.json", Some(&data_dir))
+                .unwrap_err();
+        #[cfg(windows)]
+        assert!(
+            err.contains("system directory 'windows' is forbidden"),
+            "expected system directory rejection for mixed-case UNC, got: {}",
+            err
+        );
+        #[cfg(not(windows))]
+        assert!(!err.is_empty());
     }
 }

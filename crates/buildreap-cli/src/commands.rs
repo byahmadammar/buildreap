@@ -1,3 +1,4 @@
+use crate::html_report;
 use crate::tui;
 use buildreap_core::{
     builtin_rules, default_ai_and_global_cache_roots, default_scan_roots, format_bytes,
@@ -66,6 +67,12 @@ pub struct ScanArgs {
     /// Emit RFC-4180 CSV report
     #[arg(long, conflicts_with = "json")]
     pub csv: bool,
+    /// Write a self-contained shareable HTML disk-bloat report to FILE
+    #[arg(long, value_name = "FILE")]
+    pub html: Option<PathBuf>,
+    /// Mask user home directory prefixes in generated HTML reports for safe sharing
+    #[arg(long)]
+    pub redact_paths: bool,
 }
 
 #[derive(Debug, Args)]
@@ -231,6 +238,12 @@ fn cmd_scan(args: ScanArgs) -> Result<(), String> {
     )?;
 
     let report = scan(&opts);
+    if let Some(ref html_path) = args.html {
+        html_report::write_html_report(&report, html_path, args.redact_paths)?;
+        if args.json || args.csv {
+            eprintln!("HTML report written to: {}", html_path.display());
+        }
+    }
     if args.json {
         let out = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("failed to serialize JSON report: {}", e))?;
@@ -239,6 +252,9 @@ fn cmd_scan(args: ScanArgs) -> Result<(), String> {
         print_scan_csv(&report);
     } else {
         print_scan_table(&report);
+        if let Some(ref html_path) = args.html {
+            println!("\nHTML report written to: {}", html_path.display());
+        }
     }
     Ok(())
 }
@@ -329,11 +345,48 @@ fn print_scan_table(report: &ScanReport) {
 
     if report.items.is_empty() {
         println!("(no matching developer artifacts found)");
+    } else {
+        let wins = format_biggest_wins(report, 5);
+        if !wins.is_empty() {
+            println!("\nBiggest Wins (Physical Reclaimable):");
+            for line in wins {
+                println!("{}", line);
+            }
+        }
     }
 
     for warn in &report.warnings {
         eprintln!("warning: {}", warn);
     }
+}
+
+fn format_biggest_wins(report: &ScanReport, limit: usize) -> Vec<String> {
+    let mut ranked: Vec<&CandidateItem> = report
+        .items
+        .iter()
+        .filter(|item| item.reclaimable_bytes > 0)
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.reclaimable_bytes
+            .cmp(&a.reclaimable_bytes)
+            .then_with(|| b.physical_bytes.cmp(&a.physical_bytes))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    ranked
+        .into_iter()
+        .take(limit)
+        .enumerate()
+        .map(|(idx, item)| {
+            format!(
+                "  #{:<2} [{:<6}] {:>12}  {:<14}  {}",
+                idx + 1,
+                safety_label(item.safety),
+                format_bytes(item.reclaimable_bytes),
+                truncate(&item.ecosystem, 14),
+                item.path.display(),
+            )
+        })
+        .collect()
 }
 
 fn cmd_clean(args: CleanArgs) -> Result<(), String> {
@@ -496,6 +549,25 @@ fn print_receipt_summary(receipt: &CleanupReceipt) {
     if let Some(ref p) = receipt.markdown_receipt_path {
         println!("  MD receipt:    {}", p.display());
     }
+    if let Some(tip) = format_recycle_bin_restore_tip(receipt) {
+        println!("\n{}", tip);
+    }
+}
+
+fn format_recycle_bin_restore_tip(receipt: &CleanupReceipt) -> Option<String> {
+    if receipt.mode != CleanupMode::RecycleBin || receipt.succeeded_count == 0 {
+        return None;
+    }
+    let receipt_ref = receipt
+        .markdown_receipt_path
+        .as_ref()
+        .or(receipt.json_receipt_path.as_ref())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| receipt.receipt_id.clone());
+    Some(format!(
+        "Recycle Bin Restore Tip: {} item(s) were moved to the Windows Recycle Bin and can be restored from Explorer.\n  See docs/RECYCLE_BIN_RESTORE.md for step-by-step recovery | Receipt: {}",
+        receipt.succeeded_count, receipt_ref
+    ))
 }
 
 fn cmd_keep(args: KeepArgs) -> Result<(), String> {
@@ -747,5 +819,150 @@ fn truncate(s: &str, max_chars: usize) -> String {
         let mut out: String = s.chars().take(max_chars - 1).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buildreap_core::ArtifactCategory;
+
+    fn sample_candidate(path: &str, eco: &str, safety: SafetyClass, reclaim: u64) -> CandidateItem {
+        CandidateItem {
+            id: path.to_string(),
+            path: PathBuf::from(path),
+            project_root: None,
+            anchor_proof: "Cargo.toml".to_string(),
+            rule_id: "rust-cargo-target".to_string(),
+            ecosystem: eco.to_string(),
+            label: "target".to_string(),
+            category: ArtifactCategory::ProjectArtifact,
+            safety,
+            safety_reason: "stale".to_string(),
+            rebuild_command: "cargo build".to_string(),
+            logical_bytes: reclaim,
+            physical_bytes: reclaim,
+            reclaimable_bytes: reclaim,
+            shared_hardlink_bytes: 0,
+            file_count: 4,
+            hardlinked_files: 0,
+            last_active_epoch_secs: 0,
+            age_days: 30,
+            active_lock_detail: None,
+            is_reparse_root: false,
+        }
+    }
+
+    #[test]
+    fn biggest_wins_sorts_by_reclaimable_bytes_descending_and_caps_at_five() {
+        let report = ScanReport {
+            scanned_roots: vec![],
+            started_at_utc: "2026-12-24T00:00:00Z".to_string(),
+            duration_ms: 10,
+            dirs_visited: 50,
+            total_logical_bytes: 0,
+            total_physical_bytes: 0,
+            total_reclaimable_bytes: 0,
+            safe_stale_reclaimable_bytes: 0,
+            items: vec![
+                sample_candidate(r"C:\dev\small\target", "Rust", SafetyClass::SafeStale, 1024),
+                sample_candidate(
+                    r"C:\dev\huge\target",
+                    "Rust",
+                    SafetyClass::SafeStale,
+                    50 * 1024 * 1024,
+                ),
+                sample_candidate(
+                    r"C:\dev\zero\node_modules",
+                    "Node.js",
+                    SafetyClass::SafeStale,
+                    0,
+                ),
+                sample_candidate(
+                    r"C:\dev\mid\node_modules",
+                    "Node.js",
+                    SafetyClass::ReviewFirst,
+                    10 * 1024 * 1024,
+                ),
+                sample_candidate(
+                    r"C:\dev\p4\target",
+                    "Rust",
+                    SafetyClass::SafeStale,
+                    4 * 1024 * 1024,
+                ),
+                sample_candidate(
+                    r"C:\dev\p5\target",
+                    "Rust",
+                    SafetyClass::SafeStale,
+                    3 * 1024 * 1024,
+                ),
+                sample_candidate(
+                    r"C:\dev\p6\target",
+                    "Rust",
+                    SafetyClass::SafeStale,
+                    2 * 1024 * 1024,
+                ),
+            ],
+            warnings: vec![],
+        };
+
+        let lines = format_biggest_wins(&report, 5);
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].contains("#1") && lines[0].contains(r"C:\dev\huge\target"));
+        assert!(lines[1].contains("#2") && lines[1].contains(r"C:\dev\mid\node_modules"));
+        assert!(lines[4].contains("#5") && lines[4].contains(r"C:\dev\p6\target"));
+        assert!(!lines.iter().any(|l| l.contains(r"C:\dev\zero")));
+        assert!(!lines.iter().any(|l| l.contains(r"C:\dev\small")));
+    }
+
+    #[test]
+    fn recycle_bin_restore_tip_only_emits_for_successful_recycle_bin_runs() {
+        let mut receipt = CleanupReceipt {
+            receipt_id: "receipt-20261224T000000Z-abcdef01".to_string(),
+            executed_at_utc: "2026-12-24T00:00:00Z".to_string(),
+            mode: CleanupMode::RecycleBin,
+            plan_sha256: "a".repeat(64),
+            succeeded_count: 3,
+            failed_count: 0,
+            expected_reclaimable_bytes: 1024,
+            actual_drive_free_delta_bytes: 1024,
+            drive_deltas: vec![],
+            duration_ms: 15,
+            results: vec![],
+            json_receipt_path: Some(PathBuf::from(r"C:\data\receipts\r1.json")),
+            markdown_receipt_path: Some(PathBuf::from(r"C:\data\receipts\r1.md")),
+        };
+
+        let tip = format_recycle_bin_restore_tip(&receipt).expect("expected restore tip");
+        assert_eq!(tip.lines().count(), 2);
+        assert!(tip.contains("Windows Recycle Bin"));
+        assert!(tip.contains("docs/RECYCLE_BIN_RESTORE.md"));
+        assert!(tip.contains(r"C:\data\receipts\r1.md"));
+
+        receipt.succeeded_count = 0;
+        assert!(format_recycle_bin_restore_tip(&receipt).is_none());
+
+        receipt.succeeded_count = 2;
+        receipt.mode = CleanupMode::FastPurge;
+        assert!(format_recycle_bin_restore_tip(&receipt).is_none());
+    }
+
+    #[test]
+    fn cli_parses_scan_html_and_redact_paths_flags() {
+        let cli = Cli::try_parse_from([
+            "buildreap",
+            "scan",
+            "--html",
+            "report.html",
+            "--redact-paths",
+        ])
+        .expect("parse scan with --html and --redact-paths");
+        match cli.command {
+            Commands::Scan(args) => {
+                assert_eq!(args.html, Some(PathBuf::from("report.html")));
+                assert!(args.redact_paths);
+            }
+            other => panic!("expected Scan command, got {:?}", other),
+        }
     }
 }

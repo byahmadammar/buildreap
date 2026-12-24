@@ -1,4 +1,5 @@
 mod commands;
+mod html_report;
 mod tui;
 
 use buildreap_gui::{run_gui, GuiLaunchOptions};

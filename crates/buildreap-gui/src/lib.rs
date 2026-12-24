@@ -14,7 +14,11 @@ pub struct GuiLaunchOptions {
 
 pub fn run_gui(opts: GuiLaunchOptions) -> Result<(), String> {
     let viewport = egui::ViewportBuilder::default()
-        .with_title("BuildReap v1.0.0 — Developer Build & AI Bloat Reclaimer")
+        .with_title(concat!(
+            "BuildReap v",
+            env!("CARGO_PKG_VERSION"),
+            " — Developer Build & AI Bloat Reclaimer"
+        ))
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([1024.0, 680.0]);
 

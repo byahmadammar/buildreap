@@ -562,7 +562,7 @@ pub fn render_tui_frame(f: &mut Frame, state: &mut TuiState) {
             Constraint::Length(3), // Header bar + gauge
             Constraint::Length(3), // Tabs + optional search
             Constraint::Min(10),   // Main split workspace (list + inspector)
-            Constraint::Length(3), // Footer status toast + key hints
+            Constraint::Length(4), // Footer: 2 bordered interior rows (status toast + key hints)
         ])
         .split(area);
 
@@ -589,9 +589,9 @@ fn render_header(f: &mut Frame, state: &TuiState, area: Rect) {
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Length(28), // Brand
+            Constraint::Length(24), // Brand
             Constraint::Min(20),    // Drive / recovery gauge
-            Constraint::Length(20), // Mode pill
+            Constraint::Length(18), // Mode pill
         ])
         .split(area);
 
@@ -679,15 +679,18 @@ fn render_header(f: &mut Frame, state: &TuiState, area: Rect) {
 }
 
 fn render_tabs_and_search(f: &mut Frame, state: &TuiState, area: Rect) {
+    let wide = area.width >= 120;
+    let search_width = if wide { 30 } else { 22 };
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Min(44), Constraint::Length(34)])
+        .constraints([Constraint::Min(44), Constraint::Length(search_width)])
         .split(area);
 
     let counts = state.tab_counts();
+    let caches_label = if wide { "Global Caches" } else { "Caches" };
     let titles = [
         format!("[1] Projects ({})", counts[0]),
-        format!("[2] Global Caches ({})", counts[1]),
+        format!("[2] {} ({})", caches_label, counts[1]),
         format!("[3] AI Models ({})", counts[2]),
         format!("[4] Shielded ({})", counts[3]),
     ]
@@ -695,6 +698,7 @@ fn render_tabs_and_search(f: &mut Frame, state: &TuiState, area: Rect) {
     .map(Line::from)
     .collect::<Vec<_>>();
 
+    let divider = if wide { " │ " } else { "│" };
     let tabs = Tabs::new(titles)
         .select(state.active_tab as usize)
         .block(
@@ -709,7 +713,7 @@ fn render_tabs_and_search(f: &mut Frame, state: &TuiState, area: Rect) {
                 .fg(ACCENT_EMERALD_BRIGHT)
                 .add_modifier(Modifier::BOLD),
         )
-        .divider(Span::styled(" │ ", Style::default().fg(BORDER_SUBTLE)));
+        .divider(Span::styled(divider, Style::default().fg(BORDER_SUBTLE)));
     f.render_widget(tabs, chunks[0]);
 
     let search_border = if state.search_active {
@@ -720,7 +724,11 @@ fn render_tabs_and_search(f: &mut Frame, state: &TuiState, area: Rect) {
     let search_text = if state.search_active {
         format!("/ {}█", state.search_query)
     } else if state.search_query.is_empty() {
-        "/ press '/' to filter".to_string()
+        if wide {
+            "/ press '/' to filter".to_string()
+        } else {
+            "/ filter ('/')".to_string()
+        }
     } else {
         format!("filter: {}", state.search_query)
     };
@@ -964,26 +972,69 @@ fn render_inspector(f: &mut Frame, state: &TuiState, area: Rect) {
 }
 
 fn render_footer(f: &mut Frame, state: &TuiState, area: Rect) {
-    let lines = vec![Line::from(vec![
-        Span::styled(
-            format!(" {} ", state.status_toast),
-            Style::default().fg(ACCENT_EMERALD_BRIGHT),
-        ),
-        Span::styled(" │ ", Style::default().fg(BORDER_SUBTLE)),
-        Span::styled(
-            "↑/↓ j/k Move  Space Toggle  a All Safe  c Clear  / Search  d SHA-256 Plan  m Mode  Enter Clean  r Rescan  q Quit",
-            Style::default().fg(TEXT_MUTED),
-        ),
-    ])];
-    let footer = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(BORDER_SUBTLE))
-                .style(Style::default().bg(BG_CARD)),
-        )
-        .wrap(Wrap { trim: true });
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let status_prefix = " ● ";
+    let max_toast_chars = inner_width.saturating_sub(status_prefix.chars().count() + 1);
+    let toast_text = truncate_chars(&state.status_toast, max_toast_chars);
+
+    let key_style = Style::default()
+        .fg(ACCENT_EMERALD_BRIGHT)
+        .add_modifier(Modifier::BOLD);
+    let label_style = Style::default().fg(TEXT_MUTED);
+
+    let hints: [(&str, &str); 11] = [
+        ("j/k", ":Move"),
+        ("Tab", ":View"),
+        ("Space", ":Toggle"),
+        ("a", ":Safe"),
+        ("c", ":Clear"),
+        ("/", ":Find"),
+        ("d", ":Plan"),
+        ("m", ":Mode"),
+        ("Enter", ":Clean"),
+        ("r", ":Scan"),
+        ("q", ":Quit"),
+    ];
+    let mut hint_spans = Vec::with_capacity(hints.len() * 3);
+    hint_spans.push(Span::raw(" "));
+    for (idx, (key, action)) in hints.iter().enumerate() {
+        if idx > 0 {
+            hint_spans.push(Span::raw(" "));
+        }
+        hint_spans.push(Span::styled(*key, key_style));
+        hint_spans.push(Span::styled(*action, label_style));
+    }
+
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(status_prefix, Style::default().fg(ACCENT_EMERALD)),
+            Span::styled(toast_text, Style::default().fg(TEXT_PRIMARY)),
+        ]),
+        Line::from(hint_spans),
+    ];
+    let footer = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(BORDER_SUBTLE))
+            .style(Style::default().bg(BG_CARD)),
+    );
     f.render_widget(footer, area);
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else if max_chars == 1 {
+        "…".to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
 }
 
 fn render_dryrun_modal(f: &mut Frame, plan: &CleanupPlan, area: Rect) {
@@ -1200,5 +1251,210 @@ fn push_ansi_color(out: &mut String, color: Color, is_fg: bool) {
         Color::Rgb(r, g, b) => out.push_str(&format!(";{};2;{};{};{}", code, r, g, b)),
         Color::Indexed(i) => out.push_str(&format!(";{};5;{}", code, i)),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn buffer_row_text(buf: &Buffer, y: u16) -> String {
+        let mut row = String::new();
+        for x in buf.area.left()..buf.area.right() {
+            row.push_str(buf[(x, y)].symbol());
+        }
+        row
+    }
+
+    fn create_rust_fixture(root: &Path, name: &str, payload_bytes: usize) -> PathBuf {
+        let proj = root.join(name);
+        let target = proj.join("target");
+        fs::create_dir_all(target.join("debug").join(".fingerprint")).unwrap();
+        fs::write(
+            proj.join("Cargo.toml"),
+            format!("[package]\nname = \"{}\"\nversion = \"0.1.0\"\n", name),
+        )
+        .unwrap();
+        fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+        fs::write(
+            target.join("debug").join("artifact.rlib"),
+            vec![0xAAu8; payload_bytes],
+        )
+        .unwrap();
+        proj
+    }
+
+    fn build_test_tui_state() -> (tempfile::TempDir, TuiState) {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        create_rust_fixture(&ws, "proj_unique_alpha_91", 8192);
+        create_rust_fixture(&ws, "proj_unique_beta_92", 4096);
+        let pinned = create_rust_fixture(&ws, "proj_unique_gamma_93", 2048);
+
+        let opts = ScanOptions {
+            roots: vec![ws],
+            min_age_secs: 0,
+            include_ai_caches: false,
+            include_global_caches: false,
+            include_recent_as_review: true,
+            pinned_keep_paths: vec![pinned],
+            max_depth: Some(6),
+        };
+        let state = TuiState::new(opts, data_dir);
+        (tmp, state)
+    }
+
+    #[test]
+    fn tui_renders_cleanly_at_100x28_without_footer_clipping() {
+        let (_tmp, mut state) = build_test_tui_state();
+        state.status_toast = format!("Status: {}", "x".repeat(140));
+
+        let backend = TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_tui_frame(f, &mut state))
+            .expect("draw 100x28");
+
+        let buf = terminal.backend().buffer();
+        let header_row = buffer_row_text(buf, 1);
+        assert!(header_row.contains("BUILDREAP"), "header: {}", header_row);
+        assert!(header_row.contains("RECYCLE BIN"), "header: {}", header_row);
+
+        let tabs_row = buffer_row_text(buf, 4);
+        assert!(tabs_row.contains("[1] Projects"), "tabs: {}", tabs_row);
+        assert!(tabs_row.contains("[4] Shielded"), "tabs: {}", tabs_row);
+
+        // Footer occupies rows 24..28: 24 top border, 25 toast, 26 keybindings, 27 bottom border
+        let toast_row = buffer_row_text(buf, 25);
+        assert!(toast_row.contains('●'), "toast row: {}", toast_row);
+        assert!(toast_row.contains("Status:"), "toast row: {}", toast_row);
+        assert!(
+            toast_row.contains('…'),
+            "long toast should truncate cleanly: {}",
+            toast_row
+        );
+
+        let hints_row = buffer_row_text(buf, 26);
+        for token in [
+            "j/k:Move",
+            "Tab:View",
+            "Space:Toggle",
+            "a:Safe",
+            "c:Clear",
+            "/:Find",
+            "d:Plan",
+            "m:Mode",
+            "Enter:Clean",
+            "r:Scan",
+            "q:Quit",
+        ] {
+            assert!(
+                hints_row.contains(token),
+                "footer keybinding '{}' clipped at 100x28: '{}'",
+                token,
+                hints_row
+            );
+        }
+
+        // Also ensure larger and compact viewports render without panicking.
+        for (w, h) in [(124, 36), (80, 24)] {
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| render_tui_frame(f, &mut state))
+                .expect("draw alternate viewport");
+        }
+    }
+
+    #[test]
+    fn tui_keyboard_navigation_and_modals_workflow() {
+        let (_tmp, mut state) = build_test_tui_state();
+
+        assert_eq!(state.active_tab, TuiTab::Projects);
+        assert_eq!(state.visible_indices().len(), 2);
+        assert_eq!(state.list_state.selected(), Some(0));
+
+        // j / k navigation
+        handle_key_event(&mut state, key(KeyCode::Char('j')));
+        assert_eq!(state.list_state.selected(), Some(1));
+        handle_key_event(&mut state, key(KeyCode::Char('k')));
+        assert_eq!(state.list_state.selected(), Some(0));
+
+        // Space toggles current SafeStale selection on and off
+        handle_key_event(&mut state, key(KeyCode::Char(' ')));
+        assert_eq!(state.selected_ids.len(), 1);
+        handle_key_event(&mut state, key(KeyCode::Char(' ')));
+        assert_eq!(state.selected_ids.len(), 0);
+
+        // 'a' selects all SafeStale items in view
+        handle_key_event(&mut state, key(KeyCode::Char('a')));
+        assert_eq!(state.selected_ids.len(), 2);
+
+        // 'd' opens SHA-256 dry-run preview modal and renders cleanly at 100x28
+        handle_key_event(&mut state, key(KeyCode::Char('d')));
+        match &state.modal {
+            ActiveModal::DryRunPreview(plan) => {
+                assert_eq!(plan.entries.len(), 2);
+                assert_eq!(plan.plan_sha256.len(), 64);
+            }
+            other => panic!("expected DryRunPreview modal, got {:?}", other),
+        }
+        let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
+        terminal
+            .draw(|f| render_tui_frame(f, &mut state))
+            .expect("draw dry-run modal");
+
+        // Esc closes modal without quitting
+        handle_key_event(&mut state, key(KeyCode::Esc));
+        assert!(matches!(state.modal, ActiveModal::None));
+        assert!(!state.should_quit);
+
+        // 'c' clears selection
+        handle_key_event(&mut state, key(KeyCode::Char('c')));
+        assert!(state.selected_ids.is_empty());
+
+        // Tab / BackTab cycle through all 4 views
+        handle_key_event(&mut state, key(KeyCode::Tab));
+        assert_eq!(state.active_tab, TuiTab::GlobalCaches);
+        handle_key_event(&mut state, key(KeyCode::Tab));
+        assert_eq!(state.active_tab, TuiTab::AiModels);
+        handle_key_event(&mut state, key(KeyCode::Tab));
+        assert_eq!(state.active_tab, TuiTab::Shielded);
+        assert_eq!(state.visible_indices().len(), 1);
+
+        handle_key_event(&mut state, key(KeyCode::BackTab));
+        assert_eq!(state.active_tab, TuiTab::AiModels);
+        handle_key_event(&mut state, key(KeyCode::BackTab));
+        assert_eq!(state.active_tab, TuiTab::GlobalCaches);
+        handle_key_event(&mut state, key(KeyCode::BackTab));
+        assert_eq!(state.active_tab, TuiTab::Projects);
+
+        // '/' enters live filter mode, filters to 1 project, Esc clears & exits filter
+        handle_key_event(&mut state, key(KeyCode::Char('/')));
+        assert!(state.search_active);
+        for ch in "alpha_91".chars() {
+            handle_key_event(&mut state, key(KeyCode::Char(ch)));
+        }
+        assert_eq!(state.visible_indices().len(), 1);
+        handle_key_event(&mut state, key(KeyCode::Esc));
+        assert!(!state.search_active);
+        assert!(state.search_query.is_empty());
+        assert_eq!(state.visible_indices().len(), 2);
+
+        // 'm' toggles mode; 'q' exits cleanly
+        handle_key_event(&mut state, key(KeyCode::Char('m')));
+        assert_eq!(state.mode, CleanupMode::FastPurge);
+        handle_key_event(&mut state, key(KeyCode::Char('q')));
+        assert!(state.should_quit);
     }
 }

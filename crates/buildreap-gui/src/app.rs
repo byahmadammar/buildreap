@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
+const BIGGEST_WINS_LIMIT: usize = 10;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     All,
@@ -130,6 +132,7 @@ pub struct BuildReapApp {
     // Filters & selection
     active_tab: ActiveTab,
     age_filter: AgeFilter,
+    biggest_wins_only: bool,
     search_query: String,
     selected_ids: HashSet<String>,
     inspected_id: Option<String>,
@@ -192,6 +195,7 @@ impl BuildReapApp {
             drive_info,
             active_tab: ActiveTab::All,
             age_filter: AgeFilter::All,
+            biggest_wins_only: false,
             search_query: String::new(),
             selected_ids: HashSet::new(),
             inspected_id: None,
@@ -568,6 +572,10 @@ impl BuildReapApp {
             .map(|(idx, _)| idx)
             .collect();
 
+        if self.biggest_wins_only {
+            return select_biggest_wins_indices(&report.items, &indices, BIGGEST_WINS_LIMIT);
+        }
+
         // Sort largest true reclaimable first, then oldest.
         indices.sort_by(|&a, &b| {
             let ia = &report.items[a];
@@ -660,6 +668,7 @@ impl BuildReapApp {
                 self.lang = Language::English;
                 self.active_tab = ActiveTab::All;
                 self.age_filter = AgeFilter::All;
+                self.biggest_wins_only = false;
                 self.search_query.clear();
                 self.show_dry_run_modal = false;
                 if let Some(report) = &self.scan_report {
@@ -800,7 +809,7 @@ impl BuildReapApp {
                             );
                             render_pill(
                                 ui,
-                                "v1.0.0",
+                                concat!("v", env!("CARGO_PKG_VERSION")),
                                 Palette::EMERALD_BRIGHT,
                                 Palette::EMERALD_SOFT,
                                 Palette::EMERALD,
@@ -900,10 +909,13 @@ impl BuildReapApp {
 
                         // Add root input field
                         let input_width = (ui.available_width() - 12.0).clamp(160.0, 280.0);
-                        let add_hint = bidi_text(&self.t(s.add_root_hint), 12.5, Palette::TEXT_DIM);
+                        let add_hint =
+                            bidi_text(&self.t(s.add_root_hint), 12.5, Palette::TEXT_MUTED);
                         let input_resp = ui.add(
                             egui::TextEdit::singleline(&mut self.add_root_input)
                                 .hint_text(add_hint)
+                                .background_color(Palette::CODE_BG)
+                                .text_color(Palette::TEXT)
                                 .desired_width(input_width),
                         );
                         let enter_pressed = input_resp.lost_focus()
@@ -1200,6 +1212,9 @@ impl BuildReapApp {
                             .min_size(Vec2::new(0.0, 26.0));
                         if ui.add(btn).clicked() {
                             self.active_tab = tab;
+                            if tab == ActiveTab::Shielded {
+                                self.biggest_wins_only = false;
+                            }
                         }
                     }
 
@@ -1286,12 +1301,61 @@ impl BuildReapApp {
                         }
                     }
 
-                    ui.add_space(12.0);
-                    let search_w = ui.available_width().clamp(180.0, 420.0);
-                    let search_hint = bidi_text(&self.t(s.search_hint), 12.5, Palette::TEXT_DIM);
+                    ui.add_space(4.0);
+                    let wins_active = self.biggest_wins_only;
+                    let wins_text_color = if wins_active {
+                        Palette::EMERALD_BRIGHT
+                    } else {
+                        Palette::TEXT_MUTED
+                    };
+                    let wins_btn = egui::Button::new(bidi_text(
+                        &self.t(s.biggest_wins_btn),
+                        11.5,
+                        wins_text_color,
+                    ))
+                    .fill(if wins_active {
+                        Palette::EMERALD_SOFT
+                    } else {
+                        Palette::PANEL_BG
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if wins_active {
+                            Palette::EMERALD
+                        } else {
+                            Palette::BORDER
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(12))
+                    .min_size(Vec2::new(0.0, 22.0));
+                    if ui
+                        .add(wins_btn)
+                        .on_hover_text(bidi_text(
+                            &self.t(s.biggest_wins_tooltip),
+                            11.5,
+                            Palette::TEXT,
+                        ))
+                        .clicked()
+                    {
+                        self.biggest_wins_only = !self.biggest_wins_only;
+                        if self.biggest_wins_only && self.active_tab == ActiveTab::Shielded {
+                            self.active_tab = ActiveTab::All;
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    let reserve_summary = if !self.scanning && self.scan_report.is_some() {
+                        190.0
+                    } else {
+                        0.0
+                    };
+                    let search_w = (ui.available_width() - reserve_summary).clamp(160.0, 360.0);
+                    let search_hint = bidi_text(&self.t(s.search_hint), 12.5, Palette::TEXT_MUTED);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
                             .hint_text(search_hint)
+                            .background_color(Palette::CODE_BG)
+                            .text_color(Palette::TEXT)
                             .desired_width(search_w),
                     );
                     if let Some(report) = &self.scan_report {
@@ -1376,11 +1440,13 @@ impl BuildReapApp {
                 let free_after = free_now.saturating_add(reclaim_capped);
 
                 ui.horizontal(|ui| {
-                    ui.label(bidi_text(
-                        &format!("{}  ({})", self.t(s.drive_space_title), drive_label),
-                        12.0,
-                        Palette::TEXT,
-                    ));
+                    if self.lang.is_arabic() {
+                        render_drive_badge(ui, &drive_label);
+                        ui.label(bidi_text(&self.t(s.drive_space_title), 12.0, Palette::TEXT));
+                    } else {
+                        ui.label(bidi_text(&self.t(s.drive_space_title), 12.0, Palette::TEXT));
+                        render_drive_badge(ui, &drive_label);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.drive_info.is_some() {
                             ui.label(bidi_text(
@@ -1742,6 +1808,32 @@ impl BuildReapApp {
                     return;
                 }
 
+                let pool_total_bytes = total_reclaimable_pool(&report.items);
+                if self.biggest_wins_only {
+                    let shown_bytes: u64 = filtered_indices
+                        .iter()
+                        .map(|&idx| report.items[idx].reclaimable_bytes)
+                        .sum();
+                    let shown_pct = format_share_pct(shown_bytes, pool_total_bytes);
+                    let summary_line = format!(
+                        "{} {} {} • {} ({} {})",
+                        self.t(s.biggest_wins_summary_prefix),
+                        filtered_indices.len(),
+                        self.t(s.biggest_wins_summary_suffix),
+                        format_bytes(shown_bytes),
+                        shown_pct,
+                        self.t(s.biggest_wins_of_total),
+                    );
+                    egui::Frame::new()
+                        .fill(Palette::CODE_BG)
+                        .stroke(Stroke::new(1.0, Palette::BORDER))
+                        .inner_margin(Margin::symmetric(12, 5))
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            ui.label(bidi_text(&summary_line, 11.0, Palette::TEXT_MUTED));
+                        });
+                }
+
                 ScrollArea::vertical()
                     .id_salt("artifact_rows_scroll")
                     .auto_shrink([false, false])
@@ -1831,22 +1923,38 @@ impl BuildReapApp {
                                             },
                                         );
 
-                                        // Name + shortened parent path
+                                        // Name + shortened parent path (with quiet rank badge in Biggest Wins mode)
                                         ui.allocate_ui_with_layout(
                                             Vec2::new(col_name, 34.0),
                                             Layout::top_down(Align::Min),
                                             |ui| {
                                                 ui.set_min_width(col_name);
                                                 ui.set_max_width(col_name);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&item.label)
-                                                            .size(12.5)
-                                                            .strong()
-                                                            .color(Palette::TEXT),
-                                                    )
-                                                    .truncate(),
-                                                );
+                                                if self.biggest_wins_only {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        render_rank_badge(ui, pos + 1);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&item.label)
+                                                                    .size(12.5)
+                                                                    .strong()
+                                                                    .color(Palette::TEXT),
+                                                            )
+                                                            .truncate(),
+                                                        );
+                                                    });
+                                                } else {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&item.label)
+                                                                .size(12.5)
+                                                                .strong()
+                                                                .color(Palette::TEXT),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                }
                                                 let parent_str = item
                                                     .path
                                                     .parent()
@@ -1888,7 +1996,7 @@ impl BuildReapApp {
                                             },
                                         );
 
-                                        // True physical reclaimable + hardlink dedup pill
+                                        // True physical reclaimable + share % / hardlink dedup pill
                                         ui.allocate_ui_with_layout(
                                             Vec2::new(col_size, 34.0),
                                             Layout::top_down(Align::Max),
@@ -1907,7 +2015,49 @@ impl BuildReapApp {
                                                         Palette::TEXT_DIM
                                                     }),
                                                 );
-                                                if item.shared_hardlink_bytes > 0 {
+                                                if self.biggest_wins_only
+                                                    && item.shared_hardlink_bytes > 0
+                                                {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                                        ui.label(
+                                                            RichText::new(format_share_pct(
+                                                                item.reclaimable_bytes,
+                                                                pool_total_bytes,
+                                                            ))
+                                                            .size(10.0)
+                                                            .monospace()
+                                                            .color(Palette::TEXT_DIM),
+                                                        );
+                                                        render_pill(
+                                                            ui,
+                                                            &format!(
+                                                                "{} {}",
+                                                                self.t(s.hardlink_dedup_pill),
+                                                                format_bytes(
+                                                                    item.shared_hardlink_bytes
+                                                                )
+                                                            ),
+                                                            Palette::SKY,
+                                                            Color32::from_rgba_unmultiplied(
+                                                                0x38, 0xBD, 0xF8, 0x20,
+                                                            ),
+                                                            Color32::from_rgba_unmultiplied(
+                                                                0x38, 0xBD, 0xF8, 0x55,
+                                                            ),
+                                                        );
+                                                    });
+                                                } else if self.biggest_wins_only {
+                                                    ui.label(
+                                                        RichText::new(format_share_pct(
+                                                            item.reclaimable_bytes,
+                                                            pool_total_bytes,
+                                                        ))
+                                                        .size(10.5)
+                                                        .monospace()
+                                                        .color(Palette::TEXT_DIM),
+                                                    );
+                                                } else if item.shared_hardlink_bytes > 0 {
                                                     render_pill(
                                                         ui,
                                                         &format!(
@@ -2330,6 +2480,8 @@ impl BuildReapApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut hash_ro)
                         .font(FontId::monospace(11.5))
+                        .background_color(Palette::CODE_BG)
+                        .text_color(Palette::EMERALD_BRIGHT)
                         .desired_width(f32::INFINITY)
                         .interactive(true),
                 );
@@ -2592,6 +2744,104 @@ fn render_pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, border: Color3
         });
 }
 
+fn render_drive_badge(ui: &mut Ui, drive_label: &str) {
+    egui::Frame::new()
+        .fill(Palette::CODE_BG)
+        .stroke(Stroke::new(1.0, Palette::BORDER))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(drive_label)
+                    .size(11.0)
+                    .monospace()
+                    .color(Palette::TEXT_MUTED),
+            );
+        });
+}
+
+fn render_rank_badge(ui: &mut Ui, rank: usize) {
+    let is_podium = rank <= 3;
+    let (fg, bg, border) = if is_podium {
+        (
+            Palette::EMERALD_BRIGHT,
+            Palette::EMERALD_SOFT,
+            Palette::EMERALD,
+        )
+    } else {
+        (Palette::TEXT_MUTED, Palette::PANEL_BG, Palette::BORDER)
+    };
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(5, 0))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("#{rank}"))
+                    .size(10.0)
+                    .monospace()
+                    .strong()
+                    .color(fg),
+            );
+        });
+}
+
+fn total_reclaimable_pool(items: &[CandidateItem]) -> u64 {
+    items
+        .iter()
+        .filter(|i| {
+            matches!(i.safety, SafetyClass::SafeStale | SafetyClass::ReviewFirst)
+                && !i.is_reparse_root
+        })
+        .map(|i| i.reclaimable_bytes)
+        .sum()
+}
+
+fn select_biggest_wins_indices(
+    items: &[CandidateItem],
+    candidate_indices: &[usize],
+    limit: usize,
+) -> Vec<usize> {
+    let mut ranked: Vec<usize> = candidate_indices
+        .iter()
+        .copied()
+        .filter(|&idx| {
+            let item = &items[idx];
+            item.reclaimable_bytes > 0
+                && matches!(
+                    item.safety,
+                    SafetyClass::SafeStale | SafetyClass::ReviewFirst
+                )
+                && !item.is_reparse_root
+        })
+        .collect();
+
+    ranked.sort_by(|&a, &b| {
+        let ia = &items[a];
+        let ib = &items[b];
+        ib.reclaimable_bytes
+            .cmp(&ia.reclaimable_bytes)
+            .then_with(|| ib.physical_bytes.cmp(&ia.physical_bytes))
+            .then_with(|| ib.age_days.cmp(&ia.age_days))
+            .then_with(|| ia.id.cmp(&ib.id))
+    });
+    ranked.truncate(limit);
+    ranked
+}
+
+fn format_share_pct(item_bytes: u64, total_bytes: u64) -> String {
+    if total_bytes == 0 || item_bytes == 0 {
+        return "0.0%".to_string();
+    }
+    let pct = (item_bytes as f64 / total_bytes as f64) * 100.0;
+    if pct < 0.05 {
+        "<0.1%".to_string()
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
 fn render_kpi_card(ui: &mut Ui, title: &str, value: &str, sub: &str, accent: Color32) {
     let resp = theme::card_frame()
         .inner_margin(Margin::symmetric(14, 10))
@@ -2685,5 +2935,110 @@ fn format_signed_bytes(delta: i64) -> String {
         format!("+{}", format_bytes(delta as u64))
     } else {
         format!("-{}", format_bytes(delta.unsigned_abs()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_candidate(
+        id: &str,
+        reclaimable_bytes: u64,
+        physical_bytes: u64,
+        age_days: u64,
+        safety: SafetyClass,
+        is_reparse_root: bool,
+    ) -> CandidateItem {
+        CandidateItem {
+            id: id.to_string(),
+            path: PathBuf::from(format!("C:\\DevWorkspace\\{id}\\target")),
+            project_root: Some(PathBuf::from(format!("C:\\DevWorkspace\\{id}"))),
+            anchor_proof: "anchor: Cargo.toml".to_string(),
+            rule_id: "rust-cargo-target".to_string(),
+            ecosystem: "Rust".to_string(),
+            label: format!("{id}/target"),
+            category: ArtifactCategory::ProjectArtifact,
+            safety,
+            safety_reason: "Stale".to_string(),
+            rebuild_command: "cargo build".to_string(),
+            logical_bytes: physical_bytes,
+            physical_bytes,
+            reclaimable_bytes,
+            shared_hardlink_bytes: 0,
+            file_count: 10,
+            hardlinked_files: 0,
+            last_active_epoch_secs: 1_700_000_000,
+            age_days,
+            active_lock_detail: None,
+            is_reparse_root,
+        }
+    }
+
+    #[test]
+    fn biggest_wins_filters_zero_and_shielded_and_sorts_strictly_desc() {
+        let items = vec![
+            mock_candidate("small", 100, 100, 90, SafetyClass::SafeStale, false),
+            mock_candidate("zero", 0, 500, 30, SafetyClass::SafeStale, false),
+            mock_candidate(
+                "pinned_huge",
+                9_999,
+                9_999,
+                60,
+                SafetyClass::PinnedKeep,
+                false,
+            ),
+            mock_candidate(
+                "locked_huge",
+                8_888,
+                8_888,
+                60,
+                SafetyClass::LockedActive,
+                false,
+            ),
+            mock_candidate(
+                "reparse_huge",
+                7_777,
+                7_777,
+                60,
+                SafetyClass::SafeStale,
+                true,
+            ),
+            mock_candidate("win1", 5_000, 5_000, 20, SafetyClass::SafeStale, false),
+            mock_candidate("win2", 3_000, 3_500, 5, SafetyClass::ReviewFirst, false),
+            mock_candidate(
+                "win3_newer",
+                2_000,
+                2_000,
+                10,
+                SafetyClass::SafeStale,
+                false,
+            ),
+            mock_candidate(
+                "win3_older",
+                2_000,
+                2_000,
+                45,
+                SafetyClass::SafeStale,
+                false,
+            ),
+        ];
+        let all_idx: Vec<usize> = (0..items.len()).collect();
+
+        let ranked = select_biggest_wins_indices(&items, &all_idx, 3);
+        let ids: Vec<&str> = ranked.iter().map(|&i| items[i].id.as_str()).collect();
+        assert_eq!(ids, vec!["win1", "win2", "win3_older"]);
+
+        let pool = total_reclaimable_pool(&items);
+        assert_eq!(pool, 5_000 + 3_000 + 2_000 + 2_000 + 100);
+    }
+
+    #[test]
+    fn share_percentage_formats_quietly_and_handles_edge_cases() {
+        assert_eq!(format_share_pct(0, 1000), "0.0%");
+        assert_eq!(format_share_pct(500, 0), "0.0%");
+        assert_eq!(format_share_pct(1, 100_000), "<0.1%");
+        assert_eq!(format_share_pct(250, 1000), "25.0%");
+        assert_eq!(format_share_pct(1000, 1000), "100.0%");
     }
 }

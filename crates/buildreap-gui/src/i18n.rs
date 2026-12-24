@@ -8,7 +8,6 @@ pub enum Language {
 }
 
 impl Language {
-    #[allow(dead_code)]
     pub fn is_arabic(self) -> bool {
         self == Language::Arabic
     }
@@ -63,6 +62,11 @@ pub struct Strings {
     // Filters
     pub filter_age_label: &'static str,
     pub age_all: &'static str,
+    pub biggest_wins_btn: &'static str,
+    pub biggest_wins_tooltip: &'static str,
+    pub biggest_wins_summary_prefix: &'static str,
+    pub biggest_wins_summary_suffix: &'static str,
+    pub biggest_wins_of_total: &'static str,
     pub search_hint: &'static str,
     pub select_safe_stale: &'static str,
     pub clear_selection: &'static str,
@@ -185,6 +189,11 @@ pub static EN: Strings = Strings {
 
     filter_age_label: "Age:",
     age_all: "All",
+    biggest_wins_btn: "Biggest Wins",
+    biggest_wins_tooltip: "Focus top physical reclaimable artifacts ranked by share of total space",
+    biggest_wins_summary_prefix: "Top",
+    biggest_wins_summary_suffix: "by physical bytes",
+    biggest_wins_of_total: "of reclaimable",
     search_hint: "Search project, ecosystem, model, path...",
     select_safe_stale: "Select Safe Stale",
     clear_selection: "Clear",
@@ -293,6 +302,12 @@ pub static AR: Strings = Strings {
 
     filter_age_label: "العمر:",
     age_all: "الكل",
+    biggest_wins_btn: "أكبر المكاسب",
+    biggest_wins_tooltip:
+        "عرض أكبر العناصر حجماً فعلياً مرتبة حسب نسبتها من إجمالي المساحة القابلة للاسترداد",
+    biggest_wins_summary_prefix: "أكبر",
+    biggest_wins_summary_suffix: "حسب الحجم الفعلي",
+    biggest_wins_of_total: "من القابل للاسترداد",
     search_hint: "بحث بالمشروع أو البيئة أو النموذج أو المسار...",
     select_safe_stale: "تحديد الآمن القديم",
     clear_selection: "مسح التحديد",
@@ -394,10 +409,20 @@ pub fn split_visual_bidi_sections(line: &str) -> Vec<String> {
             matches!(ch, '+' | '-') && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit());
         let starts_dot_token =
             ch == '.' && chars.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric());
+        let starts_hash_num = ch == '#' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit());
+        let starts_path_prefix = matches!(ch, '/' | '\\')
+            && chars
+                .get(i + 1)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '\\');
 
         let kind = if is_arabic_char(ch) {
             RunKind::Rtl
-        } else if ch.is_ascii_alphanumeric() || starts_signed_num || starts_dot_token {
+        } else if ch.is_ascii_alphanumeric()
+            || starts_signed_num
+            || starts_dot_token
+            || starts_hash_num
+            || starts_path_prefix
+        {
             RunKind::Ltr
         } else {
             RunKind::Neutral
@@ -443,7 +468,13 @@ pub fn split_visual_bidi_sections(line: &str) -> Vec<String> {
                             let continues = after.is_some_and(|a| {
                                 a.is_ascii_alphanumeric() || matches!(a, '\\' | '/' | '_' | '.')
                             });
-                            if !continues {
+                            let is_drive_colon = next == ':'
+                                && buf.len() == 1
+                                && buf.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                                && after.is_none_or(|a| {
+                                    matches!(a, '\\' | '/' | ')' | ']') || a.is_whitespace()
+                                });
+                            if !continues && !is_drive_colon {
                                 break;
                             }
                         } else if next == '/' {
@@ -452,7 +483,8 @@ pub fn split_visual_bidi_sections(line: &str) -> Vec<String> {
                                 a.is_ascii_alphanumeric()
                                     || matches!(a, '\\' | '/' | '_' | '.' | '-')
                             });
-                            let trailing_slash = after.is_none_or(|a| a.is_whitespace());
+                            let trailing_slash =
+                                after.is_none_or(|a| a.is_whitespace() || matches!(a, ')' | ']'));
                             if !continues && !trailing_slash {
                                 break;
                             }
@@ -504,7 +536,19 @@ pub fn split_visual_bidi_sections(line: &str) -> Vec<String> {
                         && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
                     let next_dot =
                         c == '.' && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric());
-                    if is_arabic_char(c) || c.is_ascii_alphanumeric() || next_signed || next_dot {
+                    let next_hash =
+                        c == '#' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit());
+                    let next_path = matches!(c, '/' | '\\')
+                        && chars
+                            .get(i + 1)
+                            .is_some_and(|n| n.is_ascii_alphanumeric() || *n == '\\');
+                    if is_arabic_char(c)
+                        || c.is_ascii_alphanumeric()
+                        || next_signed
+                        || next_dot
+                        || next_hash
+                        || next_path
+                    {
                         break;
                     }
                     buf.push(c);
@@ -1035,9 +1079,16 @@ fn shape_single_line_visual(line: &str) -> String {
                             let continues_ltr = after.is_some_and(|a| {
                                 a.is_ascii_alphanumeric() || matches!(a, '\\' | '/' | '_' | '.')
                             });
-                            let trailing_slash =
-                                next == '/' && after.is_none_or(|a| a.is_whitespace());
-                            if !continues_ltr && !trailing_slash {
+                            let is_drive_colon = next == ':'
+                                && buf.len() == 1
+                                && buf.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                                && after.is_none_or(|a| {
+                                    matches!(a, '\\' | '/' | ')' | ']') || a.is_whitespace()
+                                });
+                            let trailing_slash = next == '/'
+                                && after
+                                    .is_none_or(|a| a.is_whitespace() || matches!(a, ')' | ']'));
+                            if !continues_ltr && !is_drive_colon && !trailing_slash {
                                 break;
                             }
                         }
@@ -1224,5 +1275,68 @@ mod tests {
             .map(|s| &ntfs_job.text[s.byte_range.start.0..s.byte_range.end.0])
             .collect();
         assert_eq!(ntfs_slices, vec!["NTFS", " ", "حسابات قرص"]);
+    }
+
+    #[test]
+    fn bidi_preserves_windows_drive_labels_in_arabic_rtl() {
+        let font = egui::FontId::proportional(12.0);
+        let color = egui::Color32::WHITE;
+
+        for drive in ["C:\\", "D:\\", "E:\\", "C:"] {
+            let input = format!("توقعات المساحة الحرة على القرص ({drive})");
+            let sections = split_visual_bidi_sections(&input);
+            assert!(
+                sections.iter().any(|s| s == drive),
+                "expected intact LTR section {drive:?} in {sections:?}"
+            );
+
+            let joined: String = sections.concat();
+            let expected_wrapped = format!("({drive})");
+            assert!(
+                joined.contains(&expected_wrapped),
+                "expected {expected_wrapped:?} in joined visual text {joined:?}"
+            );
+            assert!(
+                !joined.contains(":\\C") && !joined.contains("(:\\C)") && !joined.contains("(:C)"),
+                "drive punctuation flipped in {joined:?}"
+            );
+
+            let job = bidi_layout_job(&input, font.clone(), color);
+            let job_slices: Vec<&str> = job
+                .sections
+                .iter()
+                .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
+                .collect();
+            assert!(
+                job_slices.contains(&drive),
+                "expected isolated LayoutSection {drive:?} in {job_slices:?}"
+            );
+            assert!(
+                job.text.contains(&expected_wrapped),
+                "expected {expected_wrapped:?} in LayoutJob text {:?}",
+                job.text
+            );
+
+            let visual = shape_arabic_visual(&input);
+            assert!(
+                visual.contains(&expected_wrapped),
+                "expected {expected_wrapped:?} in shape_arabic_visual output {visual:?}"
+            );
+            assert!(
+                !visual.contains(":\\C") && !visual.contains("(:\\C)") && !visual.contains("(:C)"),
+                "drive punctuation flipped in fallback shaper output {visual:?}"
+            );
+        }
+
+        // Verify rank badges (#1) and Biggest Wins summary stay properly ordered in Arabic.
+        let summary = split_visual_bidi_sections(
+            "أكبر 10 حسب الحجم الفعلي • 88.25 MiB (100.0% من القابل للاسترداد)",
+        );
+        assert!(summary.iter().any(|s| s == "10"), "got {summary:?}");
+        assert!(summary.iter().any(|s| s == "88.25 MiB"), "got {summary:?}");
+        assert!(summary.iter().any(|s| s == "100.0%"), "got {summary:?}");
+
+        let rank = split_visual_bidi_sections("العنصر #1 للتنظيف");
+        assert!(rank.iter().any(|s| s == "#1"), "got {rank:?}");
     }
 }

@@ -1,11 +1,11 @@
 use egui::{
     Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Stroke,
-    TextStyle, Visuals,
+    TextStyle, Theme, ThemePreference, Visuals,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Modern dark slate / emerald cybersecurity palette for BuildReap v1.0.0.
+/// Modern dark slate / emerald cybersecurity palette for BuildReap.
 pub struct Palette;
 
 impl Palette {
@@ -46,13 +46,20 @@ impl Palette {
 pub fn configure_theme(ctx: &Context) {
     load_system_fonts(ctx);
 
+    // Lock egui to dark mode so Windows OS Light Mode can never switch active
+    // widget styles back to stock `Visuals::light()` (which turned `TextEdit`
+    // fills solid `#FFFFFF` white).
+    ctx.set_theme(ThemePreference::Dark);
+
     let mut visuals = Visuals::dark();
     visuals.dark_mode = true;
     visuals.panel_fill = Palette::CANVAS;
     visuals.window_fill = Palette::CARD;
     visuals.faint_bg_color = Palette::PANEL_BG;
     visuals.extreme_bg_color = Palette::CODE_BG;
+    visuals.text_edit_bg_color = Some(Palette::CODE_BG);
     visuals.override_text_color = Some(Palette::TEXT);
+    visuals.weak_text_color = Some(Palette::TEXT_MUTED);
 
     visuals.window_stroke = Stroke::new(1.0, Palette::BORDER_STRONG);
     visuals.window_corner_radius = CornerRadius::same(10);
@@ -81,12 +88,11 @@ pub fn configure_theme(ctx: &Context) {
     visuals.widgets.active.corner_radius = CornerRadius::same(7);
 
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x10, 0xB9, 0x81, 0x45);
-    visuals.selection.stroke = Stroke::new(1.0, Palette::EMERALD_BRIGHT);
+    visuals.selection.stroke = Stroke::new(1.2, Palette::EMERALD);
     visuals.hyperlink_color = Palette::EMERALD_BRIGHT;
 
-    ctx.set_visuals(visuals);
-
-    let mut style = (*ctx.global_style()).clone();
+    let mut style = (*ctx.style_of(Theme::Dark)).clone();
+    style.visuals = visuals;
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.window_margin = Margin::same(14);
@@ -114,7 +120,10 @@ pub fn configure_theme(ctx: &Context) {
         egui::FontId::new(12.0, FontFamily::Monospace),
     );
 
-    ctx.set_global_style(style);
+    // Apply identical dark style to both theme slots so OS theme transitions can
+    // never expose stock light widgets.
+    ctx.set_style_of(Theme::Dark, style.clone());
+    ctx.set_style_of(Theme::Light, style);
 }
 
 /// Returns a standard rounded elevated card frame.
@@ -280,4 +289,29 @@ fn load_system_fonts(ctx: &Context) {
     }
 
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configure_theme_locks_dark_text_edit_visuals_for_both_slots() {
+        let ctx = Context::default();
+        configure_theme(&ctx);
+
+        assert_eq!(ctx.theme(), Theme::Dark);
+        for theme in [Theme::Dark, Theme::Light] {
+            let style = ctx.style_of(theme);
+            let v = &style.visuals;
+            assert!(v.dark_mode, "expected dark_mode on {theme:?}");
+            assert_eq!(v.text_edit_bg_color(), Palette::CODE_BG);
+            assert_ne!(v.text_edit_bg_color(), Color32::WHITE);
+            assert_eq!(v.extreme_bg_color, Palette::CODE_BG);
+            assert_eq!(v.override_text_color, Some(Palette::TEXT));
+            assert_eq!(v.weak_text_color(), Palette::TEXT_MUTED);
+            assert_eq!(v.widgets.inactive.bg_stroke.color, Palette::BORDER);
+            assert_eq!(v.selection.stroke.color, Palette::EMERALD);
+        }
+    }
 }
