@@ -1,11 +1,12 @@
 use crate::blocklist::{normalize_for_comparison, validate_path_not_blocked, volume_root_for};
 use crate::keep_list::{atomic_write_file, is_path_pinned, load_keep_list};
 use crate::toctou_win32::{
-    capture_root_identity, fast_purge_entry, query_free_space, recycle_bin_entry,
+    capture_root_identity, fast_purge_entry, meta_is_reparse, query_free_space, recycle_bin_entry,
+    resolve_final_target_path, verify_ancestor_chain_no_escape,
 };
 use crate::{
     portable_data_dir, CleanupMode, CleanupPlan, CleanupReceipt, DriveSpaceDelta, EngineError,
-    EntryResult, PlanEntry,
+    EntryResult, KeepList, PlanEntry,
 };
 use buildreap_core::{CandidateItem, SafetyClass};
 use sha2::{Digest, Sha256};
@@ -15,6 +16,107 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const PLAN_SCHEMA_VERSION: u32 = 1;
+const MAX_PLAN_FILE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB cap for plan JSON files
+
+fn norm_path_is_ancestor_or_eq(ancestor_norm: &str, child_norm: &str) -> bool {
+    if ancestor_norm == child_norm {
+        return true;
+    }
+    let sep = if cfg!(windows) || ancestor_norm.contains('\\') {
+        '\\'
+    } else {
+        '/'
+    };
+    if ancestor_norm.ends_with(sep) {
+        child_norm.starts_with(ancestor_norm)
+    } else {
+        child_norm.starts_with(ancestor_norm)
+            && child_norm.as_bytes().get(ancestor_norm.len()) == Some(&(sep as u8))
+    }
+}
+
+/// Reject duplicate or overlapping ancestor/descendant entries so dry-run byte totals
+/// can never double-count and execution never deletes a parent before its child.
+fn validate_no_duplicate_or_overlapping_paths(paths: &[&Path]) -> Result<(), EngineError> {
+    let mut normalized: Vec<(String, &Path)> = paths
+        .iter()
+        .map(|p| (normalize_for_comparison(p), *p))
+        .collect();
+    normalized.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+
+    for i in 0..normalized.len() {
+        let (ref anc_norm, anc_path) = normalized[i];
+        for (child_norm, child_path) in &normalized[(i + 1)..] {
+            if norm_path_is_ancestor_or_eq(anc_norm, child_norm) {
+                return Err(EngineError::ConfigError(format!(
+                    "duplicate or overlapping cleanup plan paths: '{}' and '{}'",
+                    anc_path.display(),
+                    child_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check whether `entry` (by lexical OR resolved canonical path, including `project_root`)
+/// is protected by `keep_list`.
+fn check_entry_not_pinned(entry: &PlanEntry, keep_list: &KeepList) -> Result<(), EngineError> {
+    if is_path_pinned(&entry.path, keep_list) {
+        return Err(EngineError::LockedOrUnsafe {
+            path: entry.path.clone(),
+            safety: SafetyClass::PinnedKeep,
+            reason: "path is currently pinned in keep_list.json".to_string(),
+        });
+    }
+
+    if let Some(ref proj_root) = entry.project_root {
+        if is_path_pinned(proj_root, keep_list) {
+            return Err(EngineError::LockedOrUnsafe {
+                path: entry.path.clone(),
+                safety: SafetyClass::PinnedKeep,
+                reason: format!(
+                    "parent project root '{}' is currently pinned in keep_list.json",
+                    proj_root.display()
+                ),
+            });
+        }
+    }
+
+    // Also resolve canonical final paths when accessible on disk to defeat ancestor-junction pin bypasses.
+    if entry.path.symlink_metadata().is_ok() {
+        let resolved_target = resolve_final_target_path(&entry.path)?;
+        validate_path_not_blocked(&resolved_target)?;
+        if is_path_pinned(&resolved_target, keep_list) {
+            return Err(EngineError::LockedOrUnsafe {
+                path: entry.path.clone(),
+                safety: SafetyClass::PinnedKeep,
+                reason: format!(
+                    "resolved target '{}' is currently pinned in keep_list.json",
+                    resolved_target.display()
+                ),
+            });
+        }
+    }
+
+    if let Some(ref proj_root) = entry.project_root {
+        if proj_root.symlink_metadata().is_ok() {
+            let resolved_proj = resolve_final_target_path(proj_root)?;
+            if is_path_pinned(&resolved_proj, keep_list) {
+                return Err(EngineError::LockedOrUnsafe {
+                    path: entry.path.clone(),
+                    safety: SafetyClass::PinnedKeep,
+                    reason: format!(
+                        "resolved project root '{}' is currently pinned in keep_list.json",
+                        resolved_proj.display()
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
 
 /// Deterministic SHA-256 over `schema_version` and canonically path-sorted `entries`.
 pub fn compute_plan_sha256(entries: &[PlanEntry], schema_version: u32) -> String {
@@ -83,6 +185,9 @@ pub fn build_dry_run_plan(
             });
         }
 
+        // Fail fast during dry-run planning if any ancestor is a reparse escape or resolves to a blocked path.
+        verify_ancestor_chain_no_escape(&c.path, c.project_root.as_deref())?;
+
         entries.push(PlanEntry {
             path: c.path.clone(),
             project_root: c.project_root.clone(),
@@ -98,6 +203,9 @@ pub fn build_dry_run_plan(
             rebuild_command: c.rebuild_command.clone(),
         });
     }
+
+    let entry_paths: Vec<&Path> = entries.iter().map(|e| e.path.as_path()).collect();
+    validate_no_duplicate_or_overlapping_paths(&entry_paths)?;
 
     // Store entries in canonical sorted order for deterministic manifests and diffs
     entries.sort_by(|a, b| {
@@ -128,8 +236,42 @@ pub fn save_plan_to_file(plan: &CleanupPlan, out_path: &Path) -> Result<(), Engi
     atomic_write_file(out_path, &bytes)
 }
 
-/// Load a cleanup plan JSON file and verify its SHA-256 integrity hash.
+/// Load a cleanup plan JSON file and verify its schema, bounds, and SHA-256 integrity hash.
 pub fn load_and_verify_plan_file(plan_path: &Path) -> Result<CleanupPlan, EngineError> {
+    let raw_str = plan_path.to_string_lossy().replace('/', "\\");
+    if raw_str.starts_with(r"\\.\") {
+        return Err(EngineError::BlockedPath {
+            path: plan_path.to_path_buf(),
+            reason: "Win32 device namespace paths are forbidden for plan files".to_string(),
+        });
+    }
+    let meta = fs::symlink_metadata(plan_path).map_err(|e| {
+        EngineError::IoError(format!(
+            "failed to inspect plan '{}': {}",
+            plan_path.display(),
+            e
+        ))
+    })?;
+    if meta_is_reparse(&meta) {
+        return Err(EngineError::ReparseEscapeRejected {
+            path: plan_path.to_path_buf(),
+            detail: "plan file must not be a symlink or reparse point".to_string(),
+        });
+    }
+    if !meta.is_file() {
+        return Err(EngineError::ConfigError(format!(
+            "plan path '{}' is not a regular file",
+            plan_path.display()
+        )));
+    }
+    if meta.len() > MAX_PLAN_FILE_BYTES {
+        return Err(EngineError::ConfigError(format!(
+            "plan file '{}' exceeds maximum allowed size of {} bytes",
+            plan_path.display(),
+            MAX_PLAN_FILE_BYTES
+        )));
+    }
+
     let bytes = fs::read(plan_path).map_err(|e| {
         EngineError::IoError(format!(
             "failed to read plan '{}': {}",
@@ -145,6 +287,13 @@ pub fn load_and_verify_plan_file(plan_path: &Path) -> Result<CleanupPlan, Engine
         ))
     })?;
 
+    if plan.schema_version != PLAN_SCHEMA_VERSION {
+        return Err(EngineError::ConfigError(format!(
+            "unsupported cleanup plan schema_version {} (expected {})",
+            plan.schema_version, PLAN_SCHEMA_VERSION
+        )));
+    }
+
     let actual = compute_plan_sha256(&plan.entries, plan.schema_version);
     if actual != plan.plan_sha256.to_ascii_lowercase() {
         return Err(EngineError::InvalidPlanHash {
@@ -153,16 +302,34 @@ pub fn load_and_verify_plan_file(plan_path: &Path) -> Result<CleanupPlan, Engine
         });
     }
 
+    let computed_total = plan.entries.iter().fold(0u64, |acc, e| {
+        acc.saturating_add(e.expected_reclaimable_bytes)
+    });
+    if plan.total_expected_reclaimable_bytes != computed_total {
+        return Err(EngineError::ConfigError(format!(
+            "plan total_expected_reclaimable_bytes mismatch (header {}, entries sum {})",
+            plan.total_expected_reclaimable_bytes, computed_total
+        )));
+    }
+
     Ok(plan)
 }
 
-/// Verify cryptographic plan hash, blocklist safety, safety classes, reparse flags,
-/// and live `keep_list.json` pins (protecting folders pinned *after* plan creation).
+/// Verify cryptographic plan hash, schema version, blocklist safety, safety classes, reparse flags,
+/// duplicate/overlap freedom, dry-run byte sum, and live `keep_list.json` pins (including resolved
+/// canonical paths, protecting folders pinned *after* plan creation).
 pub fn verify_plan_integrity(
     plan: &CleanupPlan,
     require_safe_stale_only: bool,
     data_dir: Option<&Path>,
 ) -> Result<(), EngineError> {
+    if plan.schema_version != PLAN_SCHEMA_VERSION {
+        return Err(EngineError::ConfigError(format!(
+            "unsupported cleanup plan schema_version {} (expected {})",
+            plan.schema_version, PLAN_SCHEMA_VERSION
+        )));
+    }
+
     let actual = compute_plan_sha256(&plan.entries, plan.schema_version);
     if actual != plan.plan_sha256.to_ascii_lowercase() {
         return Err(EngineError::InvalidPlanHash {
@@ -209,26 +376,20 @@ pub fn verify_plan_integrity(
             _ => {}
         }
 
-        if is_path_pinned(&entry.path, &keep_list) {
-            return Err(EngineError::LockedOrUnsafe {
-                path: entry.path.clone(),
-                safety: SafetyClass::PinnedKeep,
-                reason: "path is currently pinned in keep_list.json".to_string(),
-            });
-        }
+        check_entry_not_pinned(entry, &keep_list)?;
+    }
 
-        if let Some(ref proj_root) = entry.project_root {
-            if is_path_pinned(proj_root, &keep_list) {
-                return Err(EngineError::LockedOrUnsafe {
-                    path: entry.path.clone(),
-                    safety: SafetyClass::PinnedKeep,
-                    reason: format!(
-                        "parent project root '{}' is currently pinned in keep_list.json",
-                        proj_root.display()
-                    ),
-                });
-            }
-        }
+    let entry_paths: Vec<&Path> = plan.entries.iter().map(|e| e.path.as_path()).collect();
+    validate_no_duplicate_or_overlapping_paths(&entry_paths)?;
+
+    let computed_total = plan.entries.iter().fold(0u64, |acc, e| {
+        acc.saturating_add(e.expected_reclaimable_bytes)
+    });
+    if plan.total_expected_reclaimable_bytes != computed_total {
+        return Err(EngineError::ConfigError(format!(
+            "plan total_expected_reclaimable_bytes mismatch (header {}, entries sum {})",
+            plan.total_expected_reclaimable_bytes, computed_total
+        )));
     }
 
     Ok(())
@@ -359,15 +520,9 @@ pub fn execute_cleanup_plan<F: Fn(usize, usize, &Path) + Send + Sync>(
         expected_reclaimable_bytes =
             expected_reclaimable_bytes.saturating_add(entry.expected_reclaimable_bytes);
 
-        // Live keep-list re-check right before deleting each entry
+        // Live keep-list + canonical-path re-check right before deleting each entry
         let live_keep = load_keep_list(data_dir);
-        if is_path_pinned(&entry.path, &live_keep)
-            || entry
-                .project_root
-                .as_deref()
-                .map(|p| is_path_pinned(p, &live_keep))
-                .unwrap_or(false)
-        {
+        if let Err(pin_err) = check_entry_not_pinned(entry, &live_keep) {
             failed_count += 1;
             results.push(EntryResult {
                 path: entry.path.clone(),
@@ -375,7 +530,7 @@ pub fn execute_cleanup_plan<F: Fn(usize, usize, &Path) + Send + Sync>(
                 skipped_or_rejected: true,
                 bytes_reclaimed_estimate: 0,
                 files_removed: 0,
-                message: "rejected: path was pinned in keep_list.json before execution".to_string(),
+                message: format!("rejected before execution: {}", pin_err),
             });
             continue;
         }

@@ -8,6 +8,23 @@ use std::path::Path;
 /// Maximum allowed modification timestamp drift (1 ms) between plan creation and execution.
 const MAX_MTIME_DRIFT_NANOS: i128 = 1_000_000;
 
+/// Platform-aware reparse-point check (catches BOTH symlinks AND NTFS junctions on Windows).
+pub(crate) fn meta_is_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Query available free bytes for the volume hosting `path`.
 pub fn query_free_space(path: &Path) -> Option<u64> {
     #[cfg(windows)]
@@ -46,8 +63,34 @@ pub fn query_free_space(path: &Path) -> Option<u64> {
     }
 }
 
-/// Extract candidate anchor filenames (or glob suffixes like `*.csproj`) from `anchor_proof`.
-fn extract_anchor_tokens(proof: &str) -> Vec<String> {
+/// Extract candidate anchor tokens `(token, allow_directory)` from `anchor_proof`.
+///
+/// Parses BuildReap's structured `"anchor: <ANCHOR> + marker: <MARKER>"` format verbatim first
+/// so filenames containing spaces or punctuation (e.g. `My App.csproj`, `My Game.uproject`) and
+/// directory anchors (`Assets`) are preserved intact. Falls back to token splitting for legacy
+/// or manually-constructed anchor proof strings.
+fn extract_anchor_tokens(proof: &str) -> Vec<(String, bool)> {
+    let trimmed_proof = proof.trim();
+    if let Some(after_prefix) = trimmed_proof.strip_prefix("anchor:") {
+        let anchor_raw = after_prefix
+            .split(" + marker:")
+            .next()
+            .unwrap_or(after_prefix)
+            .trim()
+            .trim_matches(|c| matches!(c, '\'' | '"' | '`'));
+        if !anchor_raw.is_empty() {
+            let norm_sub = anchor_raw.replace('\\', "/");
+            if norm_sub.eq_ignore_ascii_case("assets") {
+                return vec![(anchor_raw.to_string(), true)];
+            }
+            if !norm_sub.contains('/')
+                || norm_sub.eq_ignore_ascii_case("projectsettings/projectversion.txt")
+            {
+                return vec![(norm_sub, false)];
+            }
+        }
+    }
+
     let mut tokens = Vec::new();
     for raw in proof.split(|c: char| {
         c.is_whitespace() || matches!(c, ',' | ';' | '+' | '|' | '(' | ')' | '[' | ']' | '{' | '}')
@@ -66,8 +109,12 @@ fn extract_anchor_tokens(proof: &str) -> Vec<String> {
         if part.is_empty() {
             continue;
         }
-        // Only keep plausible manifest/anchor names (with extension or known extensionless manifests)
         let lower = part.to_ascii_lowercase();
+        if lower == "assets" {
+            tokens.push((part.to_string(), true));
+            continue;
+        }
+        // Only keep plausible manifest/anchor names (with extension or known extensionless manifests)
         let looks_like_manifest = part.starts_with("*.")
             || part.contains('.')
             || matches!(
@@ -80,12 +127,12 @@ fn extract_anchor_tokens(proof: &str) -> Vec<String> {
             && !part.eq_ignore_ascii_case("cachedir.tag")
             && !part.eq_ignore_ascii_case(".rustc_info.json")
         {
-            tokens.push(part.to_string());
+            tokens.push((part.to_string(), false));
         } else {
             // Preserve recognized subpath anchors (e.g., Unity ProjectSettings/ProjectVersion.txt)
             let norm_sub = part.replace('\\', "/");
             if norm_sub.eq_ignore_ascii_case("projectsettings/projectversion.txt") {
-                tokens.push(norm_sub);
+                tokens.push((norm_sub, false));
             }
         }
     }
@@ -142,7 +189,7 @@ pub fn verify_anchor_still_present(entry: &PlanEntry) -> Result<(), EngineError>
     }
 
     let mut matched = false;
-    for token in &tokens {
+    for (token, allow_dir) in &tokens {
         if let Some(ext) = token.strip_prefix("*.") {
             let ext_lower = format!(".{}", ext.to_ascii_lowercase());
             if let Ok(rd) = std::fs::read_dir(project_root) {
@@ -155,10 +202,13 @@ pub fn verify_anchor_still_present(entry: &PlanEntry) -> Result<(), EngineError>
                                 detail: format!("anchor check failed for '{}': {}", name, e),
                             }
                         })?;
-                        if meta.file_type().is_symlink() {
+                        if meta_is_reparse(&meta) {
                             return Err(EngineError::ReparseEscapeRejected {
                                 path: entry.path.clone(),
-                                detail: format!("anchor '{}' was swapped to a symlink", name),
+                                detail: format!(
+                                    "anchor '{}' was swapped to a symlink/reparse point",
+                                    name
+                                ),
                             });
                         }
                         if meta.is_file() {
@@ -182,7 +232,7 @@ pub fn verify_anchor_still_present(entry: &PlanEntry) -> Result<(), EngineError>
                 });
             }
             if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
-                if meta.file_type().is_symlink() {
+                if meta_is_reparse(&meta) {
                     return Err(EngineError::ReparseEscapeRejected {
                         path: entry.path.clone(),
                         detail: format!(
@@ -191,30 +241,38 @@ pub fn verify_anchor_still_present(entry: &PlanEntry) -> Result<(), EngineError>
                         ),
                     });
                 }
-                if meta.is_file() {
-                    matched = true;
-                    break;
-                }
-                // File swapped to directory -> reject as TOCTOU escape!
-                if meta.is_dir() {
-                    return Err(EngineError::ToctouMismatch {
-                        path: entry.path.clone(),
-                        detail: format!(
-                            "anchor '{}' was swapped from file to directory",
-                            candidate.display()
-                        ),
-                    });
+                if *allow_dir {
+                    if meta.is_dir() {
+                        matched = true;
+                        break;
+                    }
+                } else {
+                    if meta.is_file() {
+                        matched = true;
+                        break;
+                    }
+                    // File swapped to directory -> reject as TOCTOU escape!
+                    if meta.is_dir() {
+                        return Err(EngineError::ToctouMismatch {
+                            path: entry.path.clone(),
+                            detail: format!(
+                                "anchor '{}' was swapped from file to directory",
+                                candidate.display()
+                            ),
+                        });
+                    }
                 }
             }
         }
     }
 
     if !matched {
+        let names: Vec<&str> = tokens.iter().map(|(t, _)| t.as_str()).collect();
         return Err(EngineError::ToctouMismatch {
             path: entry.path.clone(),
             detail: format!(
                 "none of expected anchor proof files ({}) exist under '{}'",
-                tokens.join(", "),
+                names.join(", "),
                 project_root.display()
             ),
         });
@@ -464,8 +522,30 @@ mod win {
         Ok((mtime_nanos, Some(file_id), is_reparse))
     }
 
+    /// Resolve the canonical Win32 final path of `path` (expanding all ancestor junctions,
+    /// symlinks, and 8.3 short names) after confirming `path` itself is NOT a reparse point.
+    pub fn resolve_final_target_path(path: &Path) -> Result<PathBuf, EngineError> {
+        let (_, _, is_reparse) = capture_root_identity(path)?;
+        if is_reparse {
+            return Err(EngineError::ReparseEscapeRejected {
+                path: path.to_path_buf(),
+                detail: "target root has FILE_ATTRIBUTE_REPARSE_POINT set".to_string(),
+            });
+        }
+        let final_raw = open_follow_for_final_path(path)?;
+        let clean = normalize_windows_display_path(Path::new(&final_raw)).map_err(|r| {
+            EngineError::BlockedPath {
+                path: path.to_path_buf(),
+                reason: format!("resolved path '{}' invalid: {}", final_raw, r),
+            }
+        })?;
+        Ok(PathBuf::from(clean))
+    }
+
     /// Walk ancestors from volume root down to `target`'s parent verifying no intermediate
-    /// ancestor between `project_root` (or drive root) and `target` is a reparse point escape.
+    /// ancestor between `project_root` (or drive root) and `target` is a reparse point escape,
+    /// AND validating that the resolved canonical final target path passes the immutable blocklist
+    /// (preventing ancestor-junction aliasing or 8.3 short-name bypass into protected paths).
     pub fn verify_ancestor_chain_no_escape(
         target: &Path,
         project_root: Option<&Path>,
@@ -553,9 +633,29 @@ mod win {
             }
         }
 
+        // Resolve final canonical path of parent + leaf (and target directly when accessible)
+        // and enforce the immutable blocklist against the REAL filesystem destination.
+        // This defeats BOTH same-volume ancestor-junction aliasing into protected paths
+        // (e.g. junction -> C:\Windows / Documents / AppData\Settings / .git) AND 8.3 short names.
+        let parent_final = open_follow_for_final_path(&parent)?;
+        let parent_clean =
+            normalize_windows_display_path(Path::new(&parent_final)).map_err(|r| {
+                EngineError::BlockedPath {
+                    path: target.to_path_buf(),
+                    reason: format!("resolved parent '{}' invalid: {}", parent_final, r),
+                }
+            })?;
+        if let Some(leaf) = norm_target_path.file_name() {
+            let resolved_via_parent = PathBuf::from(&parent_clean).join(leaf);
+            validate_path_not_blocked(&resolved_via_parent)?;
+        }
+        if target.symlink_metadata().is_ok() {
+            let resolved_target = resolve_final_target_path(target)?;
+            validate_path_not_blocked(&resolved_target)?;
+        }
+
         // Also check final resolved path of target parent matches expected if project_root is set
         if let Some(proj) = project_root {
-            let parent_final = open_follow_for_final_path(&parent)?;
             let proj_final = open_follow_for_final_path(proj)?;
             let parent_cmp = normalize_for_comparison(Path::new(&parent_final));
             let proj_cmp = normalize_for_comparison(Path::new(&proj_final));
@@ -789,7 +889,7 @@ mod win {
                 e
             ))
         })?;
-        if root_meta.file_type().is_symlink() {
+        if meta_is_reparse(&root_meta) {
             return Err(EngineError::ReparseEscapeRejected {
                 path: entry.path.clone(),
                 detail: "target root is a symlink/reparse point".to_string(),
@@ -990,7 +1090,7 @@ mod win {
                 e
             ))
         })?;
-        if root_meta.file_type().is_symlink() {
+        if meta_is_reparse(&root_meta) {
             return Err(EngineError::ReparseEscapeRejected {
                 path: entry.path.clone(),
                 detail: "target root is a reparse point / symlink".to_string(),
@@ -1046,10 +1146,16 @@ mod win {
 
         let ret = unsafe { SHFileOperationW(&mut op) };
         if ret != 0 {
+            let long_path_hint = if display_path.len() >= 248 {
+                " (path exceeds Windows Recycle Bin MAX_PATH limit; retry with FastPurge / --purge)"
+            } else {
+                ""
+            };
             return Err(EngineError::IoError(format!(
-                "SHFileOperationW failed for '{}' (code 0x{:X})",
+                "SHFileOperationW failed for '{}' (code 0x{:X}){}",
                 entry.path.display(),
-                ret
+                ret,
+                long_path_hint
             )));
         }
         if op.fAnyOperationsAborted != 0 {
@@ -1072,6 +1178,7 @@ mod win {
 #[cfg(not(windows))]
 mod unix_stub {
     use super::*;
+    use std::path::PathBuf;
 
     pub fn capture_root_identity(path: &Path) -> Result<RootIdentity, EngineError> {
         let meta = std::fs::symlink_metadata(path).map_err(|e| {
@@ -1087,10 +1194,33 @@ mod unix_stub {
         Ok((mtime_nanos, None, is_reparse))
     }
 
+    pub fn resolve_final_target_path(path: &Path) -> Result<PathBuf, EngineError> {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+            EngineError::IoError(format!("metadata failed for '{}': {}", path.display(), e))
+        })?;
+        if meta_is_reparse(&meta) {
+            return Err(EngineError::ReparseEscapeRejected {
+                path: path.to_path_buf(),
+                detail: "target root is a symlink".to_string(),
+            });
+        }
+        std::fs::canonicalize(path).map_err(|e| {
+            EngineError::IoError(format!(
+                "canonicalize failed for '{}': {}",
+                path.display(),
+                e
+            ))
+        })
+    }
+
     pub fn verify_ancestor_chain_no_escape(
-        _target: &Path,
+        target: &Path,
         _project_root: Option<&Path>,
     ) -> Result<(), EngineError> {
+        if target.symlink_metadata().is_ok() {
+            let resolved = resolve_final_target_path(target)?;
+            validate_path_not_blocked(&resolved)?;
+        }
         Ok(())
     }
 
@@ -1129,10 +1259,12 @@ mod unix_stub {
 
 #[cfg(windows)]
 pub use win::{
-    capture_root_identity, fast_purge_entry, recycle_bin_entry, verify_ancestor_chain_no_escape,
+    capture_root_identity, fast_purge_entry, recycle_bin_entry, resolve_final_target_path,
+    verify_ancestor_chain_no_escape,
 };
 
 #[cfg(not(windows))]
 pub use unix_stub::{
-    capture_root_identity, fast_purge_entry, recycle_bin_entry, verify_ancestor_chain_no_escape,
+    capture_root_identity, fast_purge_entry, recycle_bin_entry, resolve_final_target_path,
+    verify_ancestor_chain_no_escape,
 };

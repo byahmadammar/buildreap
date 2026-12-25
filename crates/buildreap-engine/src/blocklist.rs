@@ -6,6 +6,9 @@ const BLOCKED_ROOT_OS_DIRS: &[&str] = &[
     "windows",
     "program files",
     "program files (x86)",
+    "progra~1",
+    "progra~2",
+    "progra~3",
     "programdata",
     "$recycle.bin",
     "system volume information",
@@ -38,9 +41,52 @@ const BLOCKED_USER_PERSONAL_DIRS: &[&str] = &[
 ];
 
 /// Sensitive user dot-directories that should never be targeted directly or inside.
-const BLOCKED_USER_SENSITIVE_DIRS: &[&str] = &[".ssh", ".gnupg", ".aws", ".kube"];
+const BLOCKED_USER_SENSITIVE_DIRS: &[&str] = &[
+    ".ssh", ".gnupg", ".aws", ".kube", ".azure", ".gcloud", ".docker",
+];
 
-/// Recognized cache path segments permitted inside `AppData\Local\<app>\...` (depth >= 6).
+/// Tool/config roots directly under `C:\Users\<user>\<dir>` (depth 3) that must never be deleted
+/// as a whole (they contain binaries, auth tokens, signing keys, or user settings), while explicit
+/// cache subdirectories inside them (depth >= 4, e.g. `.cargo\registry\cache`, `.claude\cache`)
+/// remain cleanable.
+const BLOCKED_USER_TOOL_ROOT_DIRS: &[&str] = &[
+    ".cache",
+    ".cargo",
+    ".rustup",
+    ".vscode",
+    ".claude",
+    ".cursor",
+    ".codex",
+    ".gemini",
+    ".config",
+    ".ollama",
+    ".lmstudio",
+    ".nuget",
+    ".gradle",
+    ".bun",
+];
+
+/// Sensitive dotfiles and private key filenames rejected as direct deletion targets (lowercased).
+const BLOCKED_SENSITIVE_FILENAMES: &[&str] = &[
+    ".env",
+    ".gitconfig",
+    ".gitignore",
+    ".gitmodules",
+    ".gitattributes",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    "id_rsa",
+    "id_ed25519",
+];
+
+/// Pure single-purpose developer cache directories that Windows tools place directly
+/// under `AppData\Local\<dir>` (or `AppData\Roaming\npm-cache`) at depth 5, never holding
+/// user settings or installed binaries.
+const ALLOWED_APPDATA_DIRECT_CACHE_DIRS: &[&str] =
+    &["npm-cache", "ms-playwright", "pnpm-store", "go-build"];
+
+/// Recognized cache path segments permitted inside `AppData\{Local,Roaming,LocalLow}\<app>\...` (depth >= 6).
 const ALLOWED_APPDATA_CACHE_MARKERS: &[&str] = &[
     "temp",
     "tmp",
@@ -50,12 +96,14 @@ const ALLOWED_APPDATA_CACHE_MARKERS: &[&str] = &[
     "hf_cache",
     "huggingface",
     "hub",
+    "xet",
     "pip",
     "uv",
     "npm",
     "npm-cache",
     "pnpm",
     "yarn",
+    "bun",
     "nuget",
     "ms-playwright",
     "playwright",
@@ -75,6 +123,7 @@ const ALLOWED_APPDATA_CACHE_MARKERS: &[&str] = &[
     "torch",
     "whisper",
     "sentence_transformers",
+    "claude-code",
     "matplotlib",
     "fontconfig",
     "__pycache__",
@@ -104,11 +153,12 @@ const BLOCKED_LOCKFILES: &[&str] = &[
     "packages.lock.json",
 ];
 
-/// Source, config, project, and documentation file extensions rejected as direct deletion targets.
+/// Source, config, project, key/secret, and documentation file extensions rejected as direct deletion targets.
 const BLOCKED_SOURCE_EXTENSIONS: &[&str] = &[
     ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".cs", ".fs", ".vb", ".cpp", ".cc",
     ".c", ".h", ".hpp", ".go", ".java", ".kt", ".scala", ".dart", ".php", ".rb", ".zig", ".ex",
-    ".exs", ".sql", ".toml", ".yaml", ".yml", ".json", ".md", ".sln", ".csproj",
+    ".exs", ".sql", ".toml", ".yaml", ".yml", ".json", ".md", ".sln", ".csproj", ".pem", ".key",
+    ".p12", ".pfx", ".kdbx",
 ];
 
 /// Strip Windows extended-length prefixes (`\\?\`, `\\?\UNC\`) and normalize slashes to `\`.
@@ -239,9 +289,13 @@ fn parse_windows_components(raw: &str) -> Result<(String, Vec<String>), &'static
         if server.is_empty() || share.is_empty() {
             return Err("incomplete UNC path");
         }
+        let share_lower = share.to_lowercase();
+        if matches!(share_lower.as_str(), "admin$" | "ipc$" | "print$") {
+            return Err("administrative UNC shares (ADMIN$, IPC$, PRINT$) are forbidden");
+        }
         let rem = iter.next().unwrap_or("");
         (
-            format!(r"\\{}\{}\", server.to_lowercase(), share.to_lowercase()),
+            format!(r"\\{}\{}\", server.to_lowercase(), share_lower),
             rem,
         )
     } else if stripped.starts_with('\\') {
@@ -389,13 +443,22 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
         ));
     }
 
-    // Reject source files and lockfiles as direct deletion targets
+    // Reject source files, sensitive dotfiles, and lockfiles as direct deletion targets
     let last = comps[comps.len() - 1].trim_end_matches([' ', '.']);
     if BLOCKED_LOCKFILES.contains(&last) {
         return Err(blocked(
             path,
             format!(
                 "lockfile '{}' is protected and cannot be deleted directly",
+                last
+            ),
+        ));
+    }
+    if BLOCKED_SENSITIVE_FILENAMES.contains(&last) || last.starts_with(".env.") {
+        return Err(blocked(
+            path,
+            format!(
+                "sensitive config/secret file '{}' is protected and cannot be deleted directly",
                 last
             ),
         ));
@@ -457,11 +520,22 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
                 ));
             }
 
-            // Sensitive credential dirs: .ssh, .gnupg, .aws, .kube (root or contents)
+            // Sensitive credential dirs: .ssh, .gnupg, .aws, .kube, .azure, .gcloud, .docker (root or contents)
             if BLOCKED_USER_SENSITIVE_DIRS.iter().any(|d| user_sub == d) {
                 return Err(blocked(
                     path,
                     format!("sensitive user directory '{}' is protected", user_sub),
+                ));
+            }
+
+            // Tool/config root dirs directly under C:\Users\<user>\<tool> (depth 3 only; cache subdirs remain cleanable)
+            if comps.len() == 3 && BLOCKED_USER_TOOL_ROOT_DIRS.iter().any(|d| user_sub == d) {
+                return Err(blocked(
+                    path,
+                    format!(
+                        "user tool/config root directory '{}' is protected (target a specific cache subdirectory instead)",
+                        user_sub
+                    ),
                 ));
             }
 
@@ -482,18 +556,25 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
                     ));
                 }
                 // Direct app root under AppData\Local\<app>, AppData\Roaming\<app>, AppData\LocalLow\<app>
+                // (except the 4 explicit single-purpose Windows cache directories above).
                 if comps.len() == 5
                     && (appdata_tier == "local"
                         || appdata_tier == "roaming"
                         || appdata_tier == "locallow")
                 {
-                    return Err(blocked(
-                        path,
-                        format!(
-                            "direct application root under AppData\\{} is protected",
-                            appdata_tier
-                        ),
-                    ));
+                    let app_dir = comps[4].as_str();
+                    let is_allowed_direct_cache = (appdata_tier == "local"
+                        && ALLOWED_APPDATA_DIRECT_CACHE_DIRS.contains(&app_dir))
+                        || (appdata_tier == "roaming" && app_dir == "npm-cache");
+                    if !is_allowed_direct_cache {
+                        return Err(blocked(
+                            path,
+                            format!(
+                                "direct application root under AppData\\{} is protected",
+                                appdata_tier
+                            ),
+                        ));
+                    }
                 }
                 // Deeper than AppData\{Local,Roaming,LocalLow}\<app>: require recognized cache/temp marker
                 if comps.len() >= 6
@@ -507,6 +588,7 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
                             || seg.contains("cache")
                             || seg.starts_with("models--")
                             || seg.starts_with("datasets--")
+                            || seg.starts_with("spaces--")
                     });
                     if !has_cache_marker {
                         return Err(blocked(

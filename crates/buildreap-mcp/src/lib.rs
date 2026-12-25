@@ -1,6 +1,6 @@
 use buildreap_core::{
-    default_scan_roots, format_bytes, parse_age_duration, scan, CandidateItem, SafetyClass,
-    ScanOptions,
+    default_ai_cache_roots, default_global_cache_roots, default_scan_roots, format_bytes,
+    parse_age_duration, scan, CandidateItem, SafetyClass, ScanOptions,
 };
 use buildreap_engine::{
     build_dry_run_plan, compute_plan_sha256, execute_cleanup_plan, is_path_pinned,
@@ -523,11 +523,6 @@ fn build_scan_options(
     args: &Map<String, Value>,
     data_dir: Option<&Path>,
 ) -> Result<ScanOptions, String> {
-    let roots = match parse_string_array(args, "paths")? {
-        Some(list) if !list.is_empty() => list.into_iter().map(PathBuf::from).collect(),
-        _ => default_scan_roots(),
-    };
-
     let older_than_spec = match args.get("older_than") {
         None | Some(Value::Null) => "14d",
         Some(Value::String(s)) => s.as_str(),
@@ -537,6 +532,20 @@ fn build_scan_options(
 
     let include_ai_caches = parse_optional_bool(args, "include_ai_caches", true)?;
     let include_global_caches = parse_optional_bool(args, "include_global_caches", true)?;
+
+    let roots = match parse_string_array(args, "paths")? {
+        Some(list) if !list.is_empty() => list.into_iter().map(PathBuf::from).collect(),
+        _ => {
+            let mut defaults = default_scan_roots();
+            if include_ai_caches {
+                defaults.extend(default_ai_cache_roots());
+            }
+            if include_global_caches {
+                defaults.extend(default_global_cache_roots());
+            }
+            defaults
+        }
+    };
 
     let keep_list = load_keep_list(data_dir);
     let pinned_keep_paths = keep_list.entries.into_iter().map(|e| e.path).collect();
@@ -1038,7 +1047,12 @@ fn tool_reclaim_approved_plan(args: &Map<String, Value>, data_dir: Option<&Path>
         if let Err(e) = validate_path_not_blocked(&entry.path) {
             return tool_text_result(format!("MCP safety rejection: {}", e), true);
         }
-        if is_path_pinned(&entry.path, &keep_list) {
+        if is_path_pinned(&entry.path, &keep_list)
+            || entry
+                .project_root
+                .as_deref()
+                .is_some_and(|p| is_path_pinned(p, &keep_list))
+        {
             return tool_text_result(
                 format!(
                     "MCP safety rejection: entry '{}' is protected by keep_list.json",

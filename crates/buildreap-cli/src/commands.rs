@@ -1,9 +1,9 @@
 use crate::html_report;
 use crate::tui;
 use buildreap_core::{
-    builtin_rules, default_ai_and_global_cache_roots, default_scan_roots, format_bytes,
-    parse_age_duration, query_drive_space, scan, CandidateItem, DriveSpaceInfo, SafetyClass,
-    ScanOptions, ScanReport,
+    builtin_rules, default_ai_and_global_cache_roots, default_ai_cache_roots,
+    default_global_cache_roots, default_scan_roots, format_bytes, parse_age_duration,
+    query_drive_space, scan, CandidateItem, DriveSpaceInfo, SafetyClass, ScanOptions, ScanReport,
 };
 use buildreap_engine::{
     add_keep_path, build_dry_run_plan, execute_cleanup_plan, load_and_verify_plan_file,
@@ -208,7 +208,14 @@ pub fn build_scan_options(
 ) -> Result<ScanOptions, String> {
     let min_age_secs = parse_age_duration(older_than)?;
     let roots = if paths.is_empty() {
-        default_scan_roots()
+        let mut defaults = default_scan_roots();
+        if include_ai_caches {
+            defaults.extend(default_ai_cache_roots());
+        }
+        if include_global_caches {
+            defaults.extend(default_global_cache_roots());
+        }
+        defaults
     } else {
         paths.to_vec()
     };
@@ -489,7 +496,7 @@ fn execute_with_output(
     data_dir: &Path,
 ) -> Result<CleanupReceipt, String> {
     let progress = |idx: usize, total: usize, path: &Path| {
-        eprintln!("[{}/{}] Processing {}", idx + 1, total, path.display());
+        eprintln!("[{}/{}] Processing {}", idx, total, path.display());
     };
     execute_cleanup_plan(
         plan,
@@ -964,5 +971,16 @@ mod tests {
             }
             other => panic!("expected Scan command, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn build_scan_options_preserves_explicit_paths_without_leaking_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        let explicit = vec![tmp.path().join("only_here")];
+        let opts = build_scan_options(&explicit, "7d", true, true, tmp.path()).unwrap();
+        assert_eq!(opts.roots, explicit);
+        assert_eq!(opts.min_age_secs, 7 * 86_400);
+        assert!(opts.include_ai_caches);
+        assert!(opts.include_global_caches);
     }
 }

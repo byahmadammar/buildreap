@@ -17,8 +17,8 @@ pub use plan::{
     save_plan_to_file, verify_plan_integrity,
 };
 pub use toctou_win32::{
-    capture_root_identity, query_free_space, verify_ancestor_chain_no_escape,
-    verify_anchor_still_present,
+    capture_root_identity, query_free_space, resolve_final_target_path,
+    verify_ancestor_chain_no_escape, verify_anchor_still_present,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,5 +489,192 @@ mod tests {
             Path::new(r"C:\DevWorkspace\MyApp\target"),
             &removed
         ));
+    }
+
+    #[test]
+    fn blocklist_rejects_admin_shares_83_names_tool_roots_and_secrets() {
+        let blocked = [
+            r"\\server\ADMIN$\System32\drivers",
+            r"\\127.0.0.1\admin$\Temp\cache",
+            r"\\server\IPC$\pipe\foo",
+            r"\\server\PRINT$\spool\drivers",
+            r"C:\PROGRA~1\App\bin",
+            r"C:\PROGRA~2\App\cache",
+            r"C:\PROGRA~3\Vendor\data",
+            r"C:\Users\example\.cargo",
+            r"C:\Users\example\.rustup",
+            r"C:\Users\example\.vscode",
+            r"C:\Users\example\.claude",
+            r"C:\Users\example\.cursor",
+            r"C:\Users\example\.codex",
+            r"C:\Users\example\.gemini",
+            r"C:\Users\example\.ollama",
+            r"C:\Users\example\.lmstudio",
+            r"C:\Users\example\.nuget",
+            r"C:\Users\example\.gradle",
+            r"C:\Users\example\.bun",
+            r"C:\Users\example\.cache",
+            r"C:\Users\example\.azure\tokens",
+            r"C:\Users\example\.gcloud\creds",
+            r"C:\Users\example\.docker\config",
+            r"C:\Users\example\AppData\Local\uv",
+            r"C:\Users\example\AppData\Local\Yarn",
+            r"C:\Users\example\AppData\Local\Ollama",
+            r"C:\DevWorkspace\repo\.env",
+            r"C:\DevWorkspace\repo\.env.local",
+            r"C:\DevWorkspace\repo\.gitconfig",
+            r"C:\DevWorkspace\repo\.npmrc",
+            r"C:\DevWorkspace\repo\cert.pem",
+            r"C:\DevWorkspace\repo\server.key",
+            r"C:\DevWorkspace\repo\vault.kdbx",
+        ];
+
+        for p in blocked {
+            assert!(
+                validate_path_not_blocked(Path::new(p)).is_err(),
+                "expected '{}' to be blocked",
+                p
+            );
+        }
+
+        // Explicit cache subdirs inside protected user tool roots & pure Windows cache roots MUST remain cleanable.
+        let allowed = [
+            r"C:\Users\example\.cargo\registry\cache",
+            r"C:\Users\example\.claude\cache",
+            r"C:\Users\example\.ollama\models",
+            r"C:\Users\example\.gradle\caches",
+            r"C:\Users\example\.bun\install\cache",
+            r"C:\Users\example\.cache\huggingface\hub\models--org--model",
+            r"C:\Users\example\.npm",
+            r"C:\Users\example\AppData\Local\npm-cache",
+            r"C:\Users\example\AppData\Local\ms-playwright",
+            r"C:\Users\example\AppData\Local\pnpm-store",
+            r"C:\Users\example\AppData\Local\go-build",
+            r"C:\Users\example\AppData\Roaming\npm-cache",
+            r"C:\Users\example\AppData\Local\hf\spaces--org--demo",
+        ];
+
+        for p in allowed {
+            assert!(
+                validate_path_not_blocked(Path::new(p)).is_ok(),
+                "expected '{}' to be allowed, got {:?}",
+                p,
+                validate_path_not_blocked(Path::new(p))
+            );
+        }
+    }
+
+    #[test]
+    fn dry_run_plan_rejects_duplicates_overlaps_tampered_totals_and_bad_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        let target = proj.join("target");
+        let debug = target.join("debug");
+        fs::create_dir_all(&debug).unwrap();
+        fs::write(proj.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+
+        let c_target = dummy_candidate(target.clone(), Some(proj.clone()), SafetyClass::SafeStale);
+        let c_debug = dummy_candidate(debug.clone(), Some(proj.clone()), SafetyClass::SafeStale);
+
+        // Duplicate entry must fail
+        assert!(matches!(
+            build_dry_run_plan(
+                &[c_target.clone(), c_target.clone()],
+                CleanupMode::FastPurge,
+                false
+            ),
+            Err(EngineError::ConfigError(_))
+        ));
+
+        // Overlapping ancestor/descendant entries must fail
+        assert!(matches!(
+            build_dry_run_plan(&[c_target.clone(), c_debug], CleanupMode::FastPurge, false),
+            Err(EngineError::ConfigError(_))
+        ));
+
+        // Valid plan saved and verified
+        let plan = build_dry_run_plan(&[c_target], CleanupMode::RecycleBin, false).unwrap();
+        assert_eq!(plan.total_expected_reclaimable_bytes, 1024);
+
+        // Tampered total_expected_reclaimable_bytes must fail verify_plan_integrity and load_and_verify_plan_file
+        let mut tampered_total = plan.clone();
+        tampered_total.total_expected_reclaimable_bytes = 1;
+        assert!(matches!(
+            verify_plan_integrity(&tampered_total, true, Some(tmp.path())),
+            Err(EngineError::ConfigError(_))
+        ));
+        let bad_total_file = tmp.path().join("bad_total.json");
+        save_plan_to_file(&tampered_total, &bad_total_file).unwrap();
+        assert!(matches!(
+            load_and_verify_plan_file(&bad_total_file),
+            Err(EngineError::ConfigError(_))
+        ));
+
+        // Unsupported schema_version must fail even when re-hashed
+        let mut bad_schema = plan.clone();
+        bad_schema.schema_version = 99;
+        bad_schema.plan_sha256 =
+            compute_plan_sha256(&bad_schema.entries, bad_schema.schema_version);
+        assert!(matches!(
+            verify_plan_integrity(&bad_schema, true, Some(tmp.path())),
+            Err(EngineError::ConfigError(_))
+        ));
+
+        // load_and_verify_plan_file must reject directories and Win32 device namespace paths
+        assert!(load_and_verify_plan_file(tmp.path()).is_err());
+        assert!(matches!(
+            load_and_verify_plan_file(Path::new(r"\\.\CON")),
+            Err(EngineError::BlockedPath { .. })
+        ));
+    }
+
+    #[test]
+    fn verify_anchor_handles_spaces_in_filenames_and_directory_anchors() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Spaced filename anchor (`My App.csproj`)
+        let dotnet_proj = tmp.path().join("My App");
+        let bin_dir = dotnet_proj.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let csproj = dotnet_proj.join("My App.csproj");
+        fs::write(&csproj, "<Project />").unwrap();
+
+        let entry = PlanEntry {
+            path: bin_dir.clone(),
+            project_root: Some(dotnet_proj.clone()),
+            rule_id: "dotnet-bin".to_string(),
+            anchor_proof: "anchor: My App.csproj + marker: bin/Debug".to_string(),
+            safety: SafetyClass::SafeStale,
+            expected_reclaimable_bytes: 100,
+            expected_logical_bytes: 100,
+            file_count: 1,
+            root_mtime_nanos: 0,
+            root_file_id: None,
+            is_reparse_point: false,
+            rebuild_command: "dotnet build".to_string(),
+        };
+        assert!(verify_anchor_still_present(&entry).is_ok());
+
+        // Swapping file anchor to a directory must fail with ToctouMismatch
+        fs::remove_file(&csproj).unwrap();
+        fs::create_dir_all(&csproj).unwrap();
+        assert!(matches!(
+            verify_anchor_still_present(&entry),
+            Err(EngineError::ToctouMismatch { .. })
+        ));
+
+        // Unity directory anchor (`Assets`) succeeds when regular directory
+        let unity_proj = tmp.path().join("UnityGame");
+        let unity_lib = unity_proj.join("Library");
+        fs::create_dir_all(unity_proj.join("Assets")).unwrap();
+        fs::create_dir_all(&unity_lib).unwrap();
+        let unity_entry = PlanEntry {
+            path: unity_lib,
+            project_root: Some(unity_proj),
+            rule_id: "unity-library".to_string(),
+            anchor_proof: "anchor: Assets + marker: Library/ArtifactDB".to_string(),
+            ..entry
+        };
+        assert!(verify_anchor_still_present(&unity_entry).is_ok());
     }
 }
