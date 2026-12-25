@@ -432,6 +432,13 @@ fn cmd_clean(args: CleanArgs) -> Result<(), String> {
     }
 
     // Path 2: scan and construct a deterministic SHA-256 cleanup plan.
+    let keep_check = load_keep_list(Some(&data_dir));
+    if let Some(ref warn) = keep_check.warning {
+        return Err(format!(
+            "refusing cleanup while keep_list.json is unreadable or corrupt: {}",
+            warn
+        ));
+    }
     let mode = mode_override.unwrap_or(CleanupMode::RecycleBin);
     let include_ai = !args.no_ai_caches && args.include_ai_caches;
     let opts = build_scan_options(

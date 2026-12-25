@@ -1,4 +1,4 @@
-use crate::disk_usage::{meta_is_reparse, system_time_to_epoch};
+use crate::disk_usage::{join_rel_path, meta_is_reparse, system_time_to_epoch, win_fs_path};
 use crate::model::{ArtifactCategory, RuleDescriptor, SafetyClass, ScanOptions};
 use std::path::{Component, Path};
 
@@ -53,38 +53,70 @@ impl ActiveProcessSnapshot {
         candidate_path: &Path,
         project_root: Option<&Path>,
     ) -> Option<String> {
+        if self.processes.is_empty() {
+            return None;
+        }
         let cand_norm = normalize_path_for_match(candidate_path);
+        let cand_canon_norm = std::fs::symlink_metadata(win_fs_path(candidate_path))
+            .is_ok_and(|m| !meta_is_reparse(&m))
+            .then(|| {
+                std::fs::canonicalize(win_fs_path(candidate_path))
+                    .ok()
+                    .map(|c| normalize_path_for_match(&c))
+                    .filter(|c| c != &cand_norm)
+            })
+            .flatten();
+
         let proj_norm = project_root.map(normalize_path_for_match);
+        let proj_canon_norm = project_root.and_then(|proj| {
+            std::fs::symlink_metadata(win_fs_path(proj))
+                .is_ok_and(|m| !meta_is_reparse(&m))
+                .then(|| {
+                    std::fs::canonicalize(win_fs_path(proj))
+                        .ok()
+                        .map(|c| normalize_path_for_match(&c))
+                        .filter(|c| proj_norm.as_deref() != Some(c.as_str()))
+                })
+                .flatten()
+        });
 
         for proc in &self.processes {
             if proc.normalized_image_path.is_empty() {
                 continue;
             }
-            if path_starts_with_norm(&proc.normalized_image_path, &cand_norm) {
+            if path_starts_with_norm(&proc.normalized_image_path, &cand_norm)
+                || cand_canon_norm
+                    .as_deref()
+                    .is_some_and(|c| path_starts_with_norm(&proc.normalized_image_path, c))
+            {
                 return Some(format!(
                     "Running process {} (PID {}) inside artifact path",
                     proc.exe_name_lower, proc.pid
                 ));
             }
-            if let Some(ref p_norm) = proj_norm {
-                if path_starts_with_norm(&proc.normalized_image_path, p_norm)
-                    && matches!(
-                        proc.exe_name_lower.as_str(),
-                        "python.exe"
-                            | "python3.exe"
-                            | "node.exe"
-                            | "bun.exe"
-                            | "dotnet.exe"
-                            | "rustc.exe"
-                            | "cargo.exe"
-                            | "java.exe"
-                    )
-                {
-                    return Some(format!(
-                        "Running project process {} (PID {}) inside project",
-                        proc.exe_name_lower, proc.pid
-                    ));
-                }
+            let in_project = proj_norm
+                .as_deref()
+                .is_some_and(|p| path_starts_with_norm(&proc.normalized_image_path, p))
+                || proj_canon_norm
+                    .as_deref()
+                    .is_some_and(|p| path_starts_with_norm(&proc.normalized_image_path, p));
+            if in_project
+                && matches!(
+                    proc.exe_name_lower.as_str(),
+                    "python.exe"
+                        | "python3.exe"
+                        | "node.exe"
+                        | "bun.exe"
+                        | "dotnet.exe"
+                        | "rustc.exe"
+                        | "cargo.exe"
+                        | "java.exe"
+                )
+            {
+                return Some(format!(
+                    "Running project process {} (PID {}) inside project",
+                    proc.exe_name_lower, proc.pid
+                ));
             }
         }
         None
@@ -174,7 +206,7 @@ pub fn is_pinned_path_norm(
     // target itself is NOT a reparse root) so scanning through an ancestor junction or
     // 8.3 short name still respects pins on the real path at scan time.
     if !is_reparse_root {
-        if let Ok(canon) = std::fs::canonicalize(candidate_path) {
+        if let Ok(canon) = std::fs::canonicalize(win_fs_path(candidate_path)) {
             let canon_norm = normalize_path_for_match(&canon);
             if canon_norm != cand_norm
                 && pinned_keep_norm
@@ -186,8 +218,8 @@ pub fn is_pinned_path_norm(
         }
     }
     if let Some(proj) = project_root {
-        if std::fs::symlink_metadata(proj).is_ok_and(|m| !meta_is_reparse(&m)) {
-            if let Ok(canon_proj) = std::fs::canonicalize(proj) {
+        if std::fs::symlink_metadata(win_fs_path(proj)).is_ok_and(|m| !meta_is_reparse(&m)) {
+            if let Ok(canon_proj) = std::fs::canonicalize(win_fs_path(proj)) {
                 let canon_proj_norm = normalize_path_for_match(&canon_proj);
                 if proj_norm.as_deref() != Some(canon_proj_norm.as_str())
                     && pinned_keep_norm
@@ -210,11 +242,11 @@ pub fn compute_project_activity_epoch_secs(project_root: &Path) -> (i64, String)
     let mut source = String::new();
 
     let git_dir = project_root.join(".git");
-    if let Ok(git_meta) = std::fs::symlink_metadata(&git_dir) {
+    if let Ok(git_meta) = std::fs::symlink_metadata(win_fs_path(&git_dir)) {
         if !meta_is_reparse(&git_meta) && git_meta.is_dir() {
             // 1. .git/logs/HEAD (reflog timestamp + mtime)
             let logs_head = git_dir.join("logs").join("HEAD");
-            if let Ok(meta) = std::fs::symlink_metadata(&logs_head) {
+            if let Ok(meta) = std::fs::symlink_metadata(win_fs_path(&logs_head)) {
                 if !meta_is_reparse(&meta) && meta.is_file() {
                     let mt = system_time_to_epoch(meta.modified().ok());
                     if mt > best {
@@ -232,14 +264,14 @@ pub fn compute_project_activity_epoch_secs(project_root: &Path) -> (i64, String)
 
             // 2. .git/HEAD and referenced branch file (guarded against path traversal / symlinks)
             let head_path = git_dir.join("HEAD");
-            if let Ok(meta) = std::fs::symlink_metadata(&head_path) {
+            if let Ok(meta) = std::fs::symlink_metadata(win_fs_path(&head_path)) {
                 if !meta_is_reparse(&meta) && meta.is_file() {
                     let mt = system_time_to_epoch(meta.modified().ok());
                     if mt > best {
                         best = mt;
                         source = ".git/HEAD".to_string();
                     }
-                    if let Ok(head_contents) = std::fs::read_to_string(&head_path) {
+                    if let Ok(head_contents) = std::fs::read_to_string(win_fs_path(&head_path)) {
                         if let Some(rel_ref) = head_contents.trim().strip_prefix("ref:") {
                             let rel_trimmed = rel_ref.trim();
                             let rel_path = Path::new(rel_trimmed);
@@ -254,8 +286,9 @@ pub fn compute_project_activity_epoch_secs(project_root: &Path) -> (i64, String)
                                     )
                                 });
                             if safe_rel {
-                                let ref_path = git_dir.join(rel_path);
-                                if let Ok(rmeta) = std::fs::symlink_metadata(&ref_path) {
+                                let ref_path = join_rel_path(&git_dir, rel_trimmed);
+                                if let Ok(rmeta) = std::fs::symlink_metadata(win_fs_path(&ref_path))
+                                {
                                     if !meta_is_reparse(&rmeta) && rmeta.is_file() {
                                         let mt = system_time_to_epoch(rmeta.modified().ok());
                                         if mt > best {
@@ -272,7 +305,7 @@ pub fn compute_project_activity_epoch_secs(project_root: &Path) -> (i64, String)
 
             // 3. .git/index mtime
             let index_path = git_dir.join("index");
-            if let Ok(meta) = std::fs::symlink_metadata(&index_path) {
+            if let Ok(meta) = std::fs::symlink_metadata(win_fs_path(&index_path)) {
                 if !meta_is_reparse(&meta) && meta.is_file() {
                     let mt = system_time_to_epoch(meta.modified().ok());
                     if mt > best {
@@ -337,7 +370,7 @@ pub fn compute_last_active_epoch_secs(
 }
 
 fn parse_git_reflog_latest_timestamp(logs_head: &Path) -> Option<i64> {
-    let contents = std::fs::read_to_string(logs_head).ok()?;
+    let contents = std::fs::read_to_string(win_fs_path(logs_head)).ok()?;
     let last_line = contents.lines().rev().find(|l| !l.trim().is_empty())?;
     // Reflog format: <old> <new> <name> <<email>> <unix_secs> <tz>\t<msg>
     let before_tab = last_line.split('\t').next()?;
@@ -353,7 +386,7 @@ fn newest_working_tree_mtime(root: &Path, max_depth: usize) -> Option<(i64, Stri
     let mut stack = vec![(root.to_path_buf(), 0usize)];
 
     while let Some((dir, depth)) = stack.pop() {
-        let entries = match std::fs::read_dir(&dir) {
+        let entries = match std::fs::read_dir(win_fs_path(&dir)) {
             Ok(e) => e,
             Err(_) => continue,
         };
@@ -372,7 +405,7 @@ fn newest_working_tree_mtime(root: &Path, max_depth: usize) -> Option<(i64, Stri
             }
             if meta.is_dir() {
                 if depth < max_depth {
-                    stack.push((entry.path(), depth + 1));
+                    stack.push((dir.join(&name_os), depth + 1));
                 }
             } else if meta.is_file() {
                 let mt = system_time_to_epoch(meta.modified().ok());
@@ -457,8 +490,10 @@ pub fn probe_candidate_locks(candidate_path: &Path, ecosystem: &str) -> Option<S
         };
 
         for rel in locks {
-            let p = candidate_path.join(rel);
-            if std::fs::symlink_metadata(&p).is_ok_and(|m| !meta_is_reparse(&m) && m.is_file()) {
+            let p = join_rel_path(candidate_path, rel);
+            if std::fs::symlink_metadata(win_fs_path(&p))
+                .is_ok_and(|m| !meta_is_reparse(&m) && m.is_file())
+            {
                 if let Some(detail) = probe_exclusive_file_lock_windows(&p) {
                     return Some(detail);
                 }
@@ -738,7 +773,7 @@ fn probe_exclusive_file_lock_windows(file_path: &Path) -> Option<String> {
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT, OPEN_EXISTING,
     };
 
-    let wide = to_wide_null(file_path);
+    let wide = crate::disk_usage::to_win_extended_wide(file_path);
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),

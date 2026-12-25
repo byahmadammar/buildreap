@@ -1,8 +1,34 @@
-use crate::blocklist::normalize_for_comparison;
+use crate::blocklist::{normalize_for_comparison, normalize_windows_display_path};
 use crate::{portable_data_dir, EngineError, KeepEntry, KeepList};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(windows)]
+fn to_win32_fs_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") {
+        return PathBuf::from(raw.replace('/', "\\"));
+    }
+    if raw.len() >= 240 && path.is_absolute() {
+        if let Ok(disp) = normalize_windows_display_path(path) {
+            if let Some(unc_rest) = disp.strip_prefix(r"\\") {
+                return PathBuf::from(format!(r"\\?\UNC\{}", unc_rest));
+            }
+            return PathBuf::from(format!(r"\\?\{}", disp));
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(not(windows))]
+fn to_win32_fs_path(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+fn canonicalize_extended(path: &Path) -> std::io::Result<PathBuf> {
+    fs::canonicalize(to_win32_fs_path(path))
+}
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -58,12 +84,14 @@ pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), EngineE
             MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
         };
 
-        let tmp_wide: Vec<u16> = tmp_path
+        let tmp_fs = to_win32_fs_path(&tmp_path);
+        let dest_fs = to_win32_fs_path(dest);
+        let tmp_wide: Vec<u16> = tmp_fs
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let dest_wide: Vec<u16> = dest
+        let dest_wide: Vec<u16> = dest_fs
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
@@ -226,9 +254,14 @@ fn norm_matches_pin_prefix(norm_target: &str, norm_entry: &str, sep: char) -> bo
 /// Returns `true` if `path` matches any pinned entry or resides strictly inside a pinned
 /// directory (boundary-safe, case-insensitive normalized prefix match on Windows).
 ///
-/// Resolves canonical paths of pinned entries (following junctions/symlinks/8.3 aliases)
-/// when accessible on disk so pinning a junction alias also protects its real destination.
+/// Symmetrically resolves canonical paths of BOTH `path` AND pinned entries (following
+/// junctions/symlinks/8.3 aliases and >MAX_PATH paths) when accessible on disk so:
+/// - pinning a junction alias protects the real path and any second alias, AND
+/// - pinning the real path protects any junction/8.3 alias pointing to it.
 pub fn is_path_pinned(path: &Path, keep_list: &KeepList) -> bool {
+    if keep_list.entries.is_empty() {
+        return false;
+    }
     let norm_target = normalize_for_comparison(path);
     if norm_target.is_empty() {
         return false;
@@ -239,17 +272,36 @@ pub fn is_path_pinned(path: &Path, keep_list: &KeepList) -> bool {
         '/'
     };
 
+    let norm_canon_target = canonicalize_extended(path)
+        .ok()
+        .map(|c| normalize_for_comparison(&c))
+        .filter(|c| !c.is_empty() && c != &norm_target);
+
     for entry in &keep_list.entries {
         let norm_entry = normalize_for_comparison(&entry.path);
         if norm_matches_pin_prefix(&norm_target, &norm_entry, sep) {
             return true;
         }
+        if norm_canon_target
+            .as_deref()
+            .is_some_and(|ct| norm_matches_pin_prefix(ct, &norm_entry, sep))
+        {
+            return true;
+        }
         // Also resolve canonical destination of the pinned entry (e.g. if user pinned an
         // NTFS junction or 8.3 short-name alias and later scans/cleans the real path).
-        if let Ok(canon_entry) = fs::canonicalize(&entry.path) {
+        if let Ok(canon_entry) = canonicalize_extended(&entry.path) {
             let norm_canon = normalize_for_comparison(&canon_entry);
-            if norm_canon != norm_entry && norm_matches_pin_prefix(&norm_target, &norm_canon, sep) {
-                return true;
+            if norm_canon != norm_entry {
+                if norm_matches_pin_prefix(&norm_target, &norm_canon, sep) {
+                    return true;
+                }
+                if norm_canon_target
+                    .as_deref()
+                    .is_some_and(|ct| norm_matches_pin_prefix(ct, &norm_canon, sep))
+                {
+                    return true;
+                }
             }
         }
     }

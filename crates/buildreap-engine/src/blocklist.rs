@@ -203,8 +203,67 @@ const BLOCKED_SOURCE_EXTENSIONS: &[&str] = &[
     ".keystore",
 ];
 
+/// Check whether a Windows path segment matches a DOS reserved device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`), with or without extension
+/// (e.g. `CON`, `CON.json`, `NUL.txt`).
+pub(crate) fn is_windows_reserved_device_segment(seg: &str) -> bool {
+    let trimmed = seg.trim_end_matches([' ', '.']);
+    let base = trimmed.split('.').next().unwrap_or(trimmed);
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+/// Check if any normal segment of `path` is a Windows DOS reserved device name.
+pub(crate) fn path_has_windows_reserved_device_name(path: &Path) -> bool {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    raw.split('\\')
+        .filter(|s| !s.is_empty())
+        .any(is_windows_reserved_device_segment)
+}
+
+/// Returns `true` if `path` refers to a UNC network path (`\\server\share\...` or `\\?\UNC\...`).
+pub(crate) fn is_unc_path(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    let unified = raw.replace('/', "\\");
+    if unified.len() >= 8 && unified.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\unc\") {
+        return true;
+    }
+    if unified.starts_with(r"\\?\") || unified.starts_with(r"\\.\") || unified.starts_with(r"\\??\")
+    {
+        return false;
+    }
+    unified.starts_with(r"\\")
+}
+
 /// Strip Windows extended-length prefixes (`\\?\`, `\\?\UNC\`) and normalize slashes to `\`.
 /// Preserves the original casing except for normalizing the prefix.
+/// Strictly rejects Win32 device namespace (`\\.\`), NT object manager (`\\??\`),
+/// `GLOBALROOT`, `Volume{...}`, and UNC-smuggled device paths (`\\?\UNC\.\...`, `\\?\UNC\?\...`).
 pub(crate) fn strip_extended_prefix_str(raw: &str) -> Result<String, &'static str> {
     if raw.is_empty() || raw.trim().is_empty() {
         return Err("path is empty");
@@ -214,15 +273,37 @@ pub(crate) fn strip_extended_prefix_str(raw: &str) -> Result<String, &'static st
     }
     let unified = raw.replace('/', "\\");
 
-    // Reject device namespace paths like \\.\PhysicalDrive0 or \\.\C:\
+    // Reject device namespace paths like \\.\PhysicalDrive0 or \\.\C:\ and NT object paths \\??\
     if unified.starts_with(r"\\.\") {
         return Err("Win32 device namespace paths are forbidden");
     }
+    if unified.starts_with(r"\\??\") {
+        return Err("Win32 NT object namespace paths are forbidden");
+    }
 
     if unified.len() >= 8 && unified.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\unc\") {
-        return Ok(format!(r"\\{}", &unified[8..]));
+        let rest = &unified[8..];
+        if rest.is_empty()
+            || rest.starts_with('\\')
+            || rest.starts_with(r".\")
+            || rest == "."
+            || rest.starts_with(r"?\")
+            || rest == "?"
+        {
+            return Err("Win32 device or malformed UNC extended paths are forbidden");
+        }
+        return Ok(format!(r"\\{}", rest));
     }
     if let Some(rest) = unified.strip_prefix(r"\\?\") {
+        if rest.is_empty()
+            || rest.starts_with('\\')
+            || rest.starts_with(r".\")
+            || rest.starts_with(r"?\")
+            || (rest.len() >= 10 && rest.as_bytes()[..10].eq_ignore_ascii_case(b"globalroot"))
+            || (rest.len() >= 7 && rest.as_bytes()[..7].eq_ignore_ascii_case(b"volume{"))
+        {
+            return Err("Win32 device/GLOBALROOT/Volume extended paths are forbidden");
+        }
         return Ok(rest.to_string());
     }
     Ok(unified)
@@ -331,7 +412,19 @@ fn parse_windows_components(raw: &str) -> Result<(String, Vec<String>), &'static
         if server.is_empty() || share.is_empty() {
             return Err("incomplete UNC path");
         }
-        let share_lower = share.to_lowercase();
+        for unc_part in [server, share] {
+            if matches!(unc_part, "." | ".." | "?")
+                || unc_part.contains(':')
+                || unc_part
+                    .chars()
+                    .any(|c| matches!(c, '*' | '?' | '<' | '>' | '"' | '|'))
+                || unc_part.ends_with('.')
+                || unc_part.ends_with(' ')
+            {
+                return Err("malformed or device-namespace UNC server/share segment is forbidden");
+            }
+        }
+        let share_lower = share.trim_end_matches([' ', '.']).to_lowercase();
         let is_drive_admin_share = share_lower.len() == 2
             && share_lower.as_bytes()[0].is_ascii_alphabetic()
             && share_lower.as_bytes()[1] == b'$';
@@ -371,6 +464,9 @@ fn parse_windows_components(raw: &str) -> Result<(String, Vec<String>), &'static
         }
         if seg.ends_with('.') || seg.ends_with(' ') {
             return Err("trailing '.' or space characters on path segments are forbidden");
+        }
+        if is_windows_reserved_device_segment(seg) {
+            return Err("Windows reserved DOS device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9) are forbidden");
         }
         comps.push(seg.to_lowercase());
     }
@@ -494,6 +590,18 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
         ));
     }
 
+    // Reject sensitive credential/key directories anywhere in the path (protects both
+    // standard `C:\Users\<user>` profiles and custom/secondary drive home directories).
+    if let Some(sens) = comps.iter().find(|c| {
+        let clean = c.trim_end_matches([' ', '.']);
+        BLOCKED_USER_SENSITIVE_DIRS.contains(&clean)
+    }) {
+        return Err(blocked(
+            path,
+            format!("sensitive credential directory '{}' is protected", sens),
+        ));
+    }
+
     // Reject source files, sensitive dotfiles, and lockfiles as direct deletion targets
     let last = comps[comps.len() - 1].trim_end_matches([' ', '.']);
     if BLOCKED_LOCKFILES.contains(&last) {
@@ -571,6 +679,24 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
                 ));
             }
 
+            // OneDrive Known Folder Move personal roots:
+            // C:\Users\<any>\OneDrive\Desktop, Documents, Pictures, etc.
+            // and C:\Users\<any>\OneDrive - <Org>\Documents, etc.
+            if comps.len() == 4
+                && (user_sub == "onedrive" || user_sub.starts_with("onedrive - "))
+                && BLOCKED_USER_PERSONAL_DIRS
+                    .iter()
+                    .any(|d| comps[3].as_str() == *d)
+            {
+                return Err(blocked(
+                    path,
+                    format!(
+                        "OneDrive personal directory '{}\\{}' is protected",
+                        user_sub, comps[3]
+                    ),
+                ));
+            }
+
             // Sensitive credential dirs: .ssh, .gnupg, .aws, .kube, .azure, .gcloud, .docker (root or contents)
             if BLOCKED_USER_SENSITIVE_DIRS.iter().any(|d| user_sub == d) {
                 return Err(blocked(
@@ -604,6 +730,14 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
                     return Err(blocked(
                         path,
                         format!("AppData\\{} root directory is protected", appdata_tier),
+                    ));
+                }
+                // Protect per-user installed application binaries under AppData\Local\Programs\*
+                // (e.g. VS Code, Python, Ollama, uv, Claude-Code).
+                if comps.len() >= 5 && appdata_tier == "local" && comps[4] == "programs" {
+                    return Err(blocked(
+                        path,
+                        "AppData\\Local\\Programs installed application directory is protected",
                     ));
                 }
                 // Direct app root under AppData\Local\<app>, AppData\Roaming\<app>, AppData\LocalLow\<app>

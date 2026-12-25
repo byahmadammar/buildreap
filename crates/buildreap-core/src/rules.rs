@@ -1,4 +1,4 @@
-use crate::disk_usage::meta_is_reparse;
+use crate::disk_usage::{join_rel_path, meta_is_reparse, win_fs_path};
 use crate::model::{ArtifactCategory, RuleDescriptor};
 use std::path::Path;
 
@@ -962,7 +962,7 @@ pub fn pattern_matches_ci(name: &str, pattern: &str) -> bool {
 /// and matches the expected anchor kind (`Assets` must be a directory; all manifest anchors
 /// must be regular files, matching `verify_anchor_still_present` in `buildreap-engine`).
 fn anchor_matches_kind(path: &Path, expect_dir: bool) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+    std::fs::symlink_metadata(win_fs_path(path)).is_ok_and(|meta| {
         !meta_is_reparse(&meta)
             && if expect_dir {
                 meta.is_dir()
@@ -974,7 +974,7 @@ fn anchor_matches_kind(path: &Path, expect_dir: bool) -> bool {
 
 /// Check if a path exists without following symlinks/junctions (rejects reparse points).
 fn exists_non_reparse(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| !meta_is_reparse(&meta))
+    std::fs::symlink_metadata(win_fs_path(path)).is_ok_and(|meta| !meta_is_reparse(&meta))
 }
 
 /// Check if a sibling/parent anchor exists relative to `parent_dir` (never following reparse points).
@@ -991,7 +991,7 @@ pub fn find_matching_anchor(parent_dir: &Path, anchors: &[&str]) -> Option<Strin
             has_glob = true;
             continue;
         }
-        let p = parent_dir.join(anchor);
+        let p = join_rel_path(parent_dir, anchor);
         // Reject intermediate reparse directory on subpath anchors (e.g. ProjectSettings).
         if anchor.contains('/') || anchor.contains('\\') {
             if let Some(sub_parent) = p.parent() {
@@ -1011,7 +1011,7 @@ pub fn find_matching_anchor(parent_dir: &Path, anchors: &[&str]) -> Option<Strin
     }
 
     // Scan parent directory entries once for wildcard anchors like `*.csproj`, `*.sln`, `*.uproject`.
-    let entries = std::fs::read_dir(parent_dir).ok()?;
+    let entries = std::fs::read_dir(win_fs_path(parent_dir)).ok()?;
     for entry in entries.flatten() {
         let Ok(meta) = entry.metadata() else {
             continue;
@@ -1043,7 +1043,7 @@ pub fn find_matching_marker(dir: &Path, markers: &[&str]) -> Option<String> {
             has_glob = true;
             continue;
         }
-        let p = dir.join(marker);
+        let p = join_rel_path(dir, marker);
         if marker.contains('/') || marker.contains('\\') {
             if let Some(sub_parent) = p.parent() {
                 if sub_parent != dir && !exists_non_reparse(sub_parent) {
@@ -1060,7 +1060,7 @@ pub fn find_matching_marker(dir: &Path, markers: &[&str]) -> Option<String> {
         return None;
     }
 
-    let entries = std::fs::read_dir(dir).ok()?;
+    let entries = std::fs::read_dir(win_fs_path(dir)).ok()?;
     for entry in entries.flatten() {
         let Ok(meta) = entry.metadata() else {
             continue;

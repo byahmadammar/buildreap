@@ -2,7 +2,7 @@ use crate::ai_bloat::{
     build_gguf_candidate_from_names, has_gguf_ext, stable_item_id, try_match_ai_or_global_cache,
     CacheEnvOverrides,
 };
-use crate::disk_usage::{measure_path, meta_is_reparse};
+use crate::disk_usage::{measure_path, meta_is_reparse, win_fs_path};
 use crate::model::{
     CandidateItem, DriveSpaceInfo, SafetyClass, ScanOptions, ScanProgress, ScanReport,
 };
@@ -40,7 +40,7 @@ impl ScanCounters {
             if !lex.is_empty() && !pinned_keep_norm.contains(&lex) {
                 pinned_keep_norm.push(lex.clone());
             }
-            if let Ok(canon) = std::fs::canonicalize(p) {
+            if let Ok(canon) = std::fs::canonicalize(win_fs_path(p)) {
                 let canon_norm = normalize_path_for_match(&canon);
                 if !canon_norm.is_empty() && !pinned_keep_norm.contains(&canon_norm) {
                     pinned_keep_norm.push(canon_norm);
@@ -71,7 +71,7 @@ impl ScanCounters {
         // Also compute canonical dedup key for non-reparse items so ancestor-junction
         // or 8.3 short-name scan roots can never emit duplicate candidates.
         let canon_key = if !item.is_reparse_root {
-            std::fs::canonicalize(&item.path)
+            std::fs::canonicalize(win_fs_path(&item.path))
                 .ok()
                 .map(|c| normalize_path_for_match(&c))
                 .filter(|c| c != &key)
@@ -154,11 +154,12 @@ pub fn run_scan<F: Fn(ScanProgress) + Send + Sync>(
 
     let mut raw_valid_roots = Vec::new();
     for root in &opts.roots {
-        if !root.exists() {
+        let root_fs = win_fs_path(root);
+        if !root_fs.exists() {
             counters.push_warning(format!("Scan root does not exist: {}", root.display()));
             continue;
         }
-        if !root.is_dir() {
+        if !root_fs.is_dir() {
             counters.push_warning(format!("Scan root is not a directory: {}", root.display()));
             continue;
         }
@@ -232,7 +233,7 @@ fn prune_overlapping_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
         .into_iter()
         .map(|p| {
             let lex = normalize_path_for_match(&p);
-            let canon = std::fs::canonicalize(&p)
+            let canon = std::fs::canonicalize(win_fs_path(&p))
                 .map(|c| normalize_path_for_match(&c))
                 .unwrap_or_else(|_| lex.clone());
             (p, lex, canon)
@@ -448,7 +449,7 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
     }
 
     // 3. Single `read_dir` pass collecting both subdirectories AND direct `.gguf` files.
-    let entries = match std::fs::read_dir(dir) {
+    let entries = match std::fs::read_dir(win_fs_path(dir)) {
         Ok(e) => e,
         Err(_) => return,
     };
@@ -457,33 +458,41 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
     let check_gguf = opts.include_ai_caches;
     let mut subdirs: Vec<(PathBuf, bool)> = Vec::new();
     let mut direct_gguf_files = Vec::new();
+    let mut has_git_or_project_manifest = false;
 
     for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let name_str = fname.to_string_lossy();
         let Ok(meta) = entry.metadata() else {
             continue;
         };
+        if name_str.eq_ignore_ascii_case(".git") {
+            has_git_or_project_manifest = true;
+        }
         let is_reparse = meta_is_reparse(&meta);
         if is_reparse {
             if collect_subdirs && is_dir_like_reparse_meta(&meta) {
-                subdirs.push((entry.path(), true));
+                subdirs.push((dir.join(&fname), true));
             }
             continue;
         }
         if meta.is_dir() {
             if collect_subdirs {
-                subdirs.push((entry.path(), false));
+                subdirs.push((dir.join(&fname), false));
             }
-        } else if check_gguf && meta.is_file() {
-            let fname = entry.file_name();
-            let s = fname.to_string_lossy();
-            if has_gguf_ext(&s) {
-                direct_gguf_files.push(s.into_owned());
+        } else if meta.is_file() {
+            if is_project_root_manifest_file(&name_str) {
+                has_git_or_project_manifest = true;
+            }
+            if check_gguf && has_gguf_ext(&name_str) {
+                direct_gguf_files.push(name_str.into_owned());
             }
         }
     }
 
-    // If direct `.gguf` files exist in this directory, emit as LM Studio / Local GGUF and stop.
-    if !direct_gguf_files.is_empty() {
+    // If direct `.gguf` files exist in a dedicated model directory (NEVER a Git repository
+    // or developer project root containing manifests!), emit as LM Studio / Local GGUF and stop.
+    if !direct_gguf_files.is_empty() && !has_git_or_project_manifest {
         if let Some(item) = build_gguf_candidate_from_names(
             dir,
             dir_name,
@@ -557,6 +566,31 @@ fn is_dir_like_reparse_meta(meta: &std::fs::Metadata) -> bool {
         let _ = meta;
         false
     }
+}
+
+fn is_project_root_manifest_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "cargo.toml"
+            | "package.json"
+            | "pyproject.toml"
+            | "go.mod"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "cmakelists.txt"
+            | "composer.json"
+            | "gemfile"
+            | "mix.exs"
+            | "build.zig"
+            | "pubspec.yaml"
+            | "project.godot"
+    ) || lower.ends_with(".sln")
+        || lower.ends_with(".csproj")
+        || lower.ends_with(".fsproj")
+        || lower.ends_with(".vbproj")
+        || lower.ends_with(".uproject")
 }
 
 fn should_skip_dir_name(name: &str) -> bool {

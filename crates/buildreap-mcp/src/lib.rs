@@ -675,6 +675,36 @@ fn metadata_is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     false
 }
 
+fn is_windows_reserved_device_segment(seg: &str) -> bool {
+    let trimmed = seg.trim_end_matches([' ', '.']);
+    let base = trimmed.split('.').next().unwrap_or(trimmed);
+    matches!(
+        base.to_ascii_lowercase().as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
 fn validate_save_plan_path(raw: &str, data_dir: Option<&Path>) -> Result<PathBuf, String> {
     if raw.trim().is_empty() {
         return Err("parameter 'save_plan_path' must be a non-empty path".to_string());
@@ -684,15 +714,42 @@ fn validate_save_plan_path(raw: &str, data_dir: Option<&Path>) -> Result<PathBuf
     }
 
     let unified = raw.replace('/', "\\");
-    if unified.starts_with(r"\\.\") {
+    if unified.starts_with(r"\\.\") || unified.starts_with(r"\\??\") {
         return Err(
-            "rejected 'save_plan_path': Win32 device namespace paths are forbidden".to_string(),
+            "rejected 'save_plan_path': Win32 device/NT namespace paths are forbidden".to_string(),
         );
     }
-    let stripped = strip_ascii_prefix_ignore_case(&unified, r"\\?\unc\")
-        .map(|s| format!(r"\\{}", s))
-        .or_else(|| unified.strip_prefix(r"\\?\").map(str::to_string))
-        .unwrap_or(unified);
+    let stripped = if let Some(unc_rest) = strip_ascii_prefix_ignore_case(&unified, r"\\?\unc\") {
+        if unc_rest.is_empty()
+            || unc_rest.starts_with('\\')
+            || unc_rest.starts_with(r".\")
+            || unc_rest == "."
+            || unc_rest.starts_with(r"?\")
+            || unc_rest == "?"
+        {
+            return Err(
+                "rejected 'save_plan_path': Win32 device/malformed UNC extended path is forbidden"
+                    .to_string(),
+            );
+        }
+        format!(r"\\{}", unc_rest)
+    } else if let Some(rest) = unified.strip_prefix(r"\\?\") {
+        if rest.is_empty()
+            || rest.starts_with('\\')
+            || rest.starts_with(r".\")
+            || rest.starts_with(r"?\")
+            || strip_ascii_prefix_ignore_case(rest, "globalroot").is_some()
+            || strip_ascii_prefix_ignore_case(rest, "volume{").is_some()
+        {
+            return Err(
+                "rejected 'save_plan_path': Win32 device/GLOBALROOT/Volume path is forbidden"
+                    .to_string(),
+            );
+        }
+        rest.to_string()
+    } else {
+        unified
+    };
 
     if let Some(unc_rest) = stripped.strip_prefix(r"\\") {
         let mut parts = unc_rest.split('\\');
@@ -701,7 +758,22 @@ fn validate_save_plan_path(raw: &str, data_dir: Option<&Path>) -> Result<PathBuf
         if server.is_empty() || share.is_empty() {
             return Err("rejected 'save_plan_path': incomplete UNC path".to_string());
         }
-        let share_lower = share.to_ascii_lowercase();
+        for unc_part in [server, share] {
+            if matches!(unc_part, "." | ".." | "?")
+                || unc_part.contains(':')
+                || unc_part
+                    .chars()
+                    .any(|c| matches!(c, '*' | '?' | '<' | '>' | '"' | '|'))
+                || unc_part.ends_with('.')
+                || unc_part.ends_with(' ')
+            {
+                return Err(format!(
+                    "rejected 'save_plan_path': malformed or device UNC segment '{}' is forbidden",
+                    unc_part
+                ));
+            }
+        }
+        let share_lower = share.trim_end_matches([' ', '.']).to_ascii_lowercase();
         let is_drive_admin_share = share_lower.len() == 2
             && share_lower.as_bytes()[0].is_ascii_alphabetic()
             && share_lower.as_bytes()[1] == b'$';
@@ -753,6 +825,12 @@ fn validate_save_plan_path(raw: &str, data_dir: Option<&Path>) -> Result<PathBuf
                 if s.ends_with('.') || s.ends_with(' ') {
                     return Err(format!(
                         "rejected 'save_plan_path': trailing dot/space forbidden in '{}'",
+                        s
+                    ));
+                }
+                if is_windows_reserved_device_segment(s) {
+                    return Err(format!(
+                        "rejected 'save_plan_path': Windows reserved device name '{}' is forbidden",
                         s
                     ));
                 }
@@ -926,6 +1004,17 @@ fn write_plan_exclusively(plan: &CleanupPlan, out_path: &Path) -> Result<(), Str
 }
 
 fn tool_preview_cleanup_plan(args: &Map<String, Value>, data_dir: Option<&Path>) -> Value {
+    let keep_check = load_keep_list(data_dir);
+    if let Some(ref warn) = keep_check.warning {
+        return tool_text_result(
+            format!(
+                "MCP safety rejection: refusing to build cleanup plan while keep_list.json is unreadable or corrupt ({})",
+                warn
+            ),
+            true,
+        );
+    }
+
     let opts = match build_scan_options(args, data_dir) {
         Ok(o) => o,
         Err(e) => return tool_text_result(e, true),
@@ -1085,6 +1174,15 @@ fn tool_reclaim_approved_plan(args: &Map<String, Value>, data_dir: Option<&Path>
 
     // Enforce MCP safety invariants strictly before execution.
     let keep_list = load_keep_list(data_dir);
+    if let Some(ref warn) = keep_list.warning {
+        return tool_text_result(
+            format!(
+                "MCP safety rejection: keep_list.json is unreadable or corrupt ({})",
+                warn
+            ),
+            true,
+        );
+    }
     for entry in &plan.entries {
         if entry.safety != SafetyClass::SafeStale {
             return tool_text_result(

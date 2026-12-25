@@ -1750,3 +1750,1031 @@ fn project_root_lexical_desync_and_canonical_duplicate_plan_rejected() {
         dup_err
     );
 }
+
+// ---------------------------------------------------------------------------
+// 18. Corrupt or exclusively-locked keep_list.json MUST fail closed!
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn corrupt_or_locked_keep_list_fails_closed_and_protects_pinned_targets() {
+    use buildreap_engine::verify_plan_integrity;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
+    };
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    let (proj, target) = create_stale_rust_project(&ws, "keep_fail_closed", 45);
+    let hashes_before = snapshot_dir_hashes(&target);
+
+    // Build plan BEFORE pinning, then pin the project.
+    let report = scan(&controlled_scan_opts(&ws, 14 * 86_400));
+    let item = report.items.iter().find(|i| i.path == target).unwrap();
+    let plan =
+        build_dry_run_plan(std::slice::from_ref(item), CleanupMode::FastPurge, false).unwrap();
+    add_keep_path(&proj, Some("critical prod".to_string()), Some(&data)).unwrap();
+
+    let keep_file = data.join("keep_list.json");
+    assert!(keep_file.is_file());
+
+    // Case A: Exclusively lock keep_list.json (dwShareMode = 0) -> load_keep_list cannot read it!
+    // Cleanup MUST fail closed (NOT treat locked keep_list.json as empty and delete pinned target!).
+    let wide = to_wide_null(&keep_file);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0, // exclusive lock
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(handle, INVALID_HANDLE_VALUE);
+
+    let locked_verify = verify_plan_integrity(&plan, true, Some(&data));
+    let locked_exec = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    );
+    unsafe { CloseHandle(handle) };
+
+    assert!(
+        locked_verify.is_err(),
+        "verify_plan_integrity MUST fail closed when keep_list.json is locked/unreadable, got Ok"
+    );
+    assert!(
+        locked_exec.is_err(),
+        "execute_cleanup_plan MUST fail closed when keep_list.json is locked/unreadable, got {:?}",
+        locked_exec
+    );
+    assert_eq!(
+        snapshot_dir_hashes(&target),
+        hashes_before,
+        "pinned target must survive when keep_list.json is locked!"
+    );
+
+    // Case B: Corrupt keep_list.json -> verify, execute, and MCP reclaim MUST all fail closed!
+    fs::write(&keep_file, "{ corrupt json !!!").unwrap();
+    assert!(
+        verify_plan_integrity(&plan, true, Some(&data)).is_err(),
+        "verify_plan_integrity MUST fail closed on corrupt keep_list.json"
+    );
+    assert!(
+        execute_cleanup_plan::<fn(usize, usize, &Path)>(
+            &plan,
+            CleanupMode::FastPurge,
+            true,
+            Some(&data),
+            None,
+        )
+        .is_err(),
+        "execute_cleanup_plan MUST fail closed on corrupt keep_list.json"
+    );
+
+    let mcp_resp: Value = serde_json::from_str(
+        &handle_mcp_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "reclaim_approved_plan",
+                    "arguments": {
+                        "plan": plan,
+                        "plan_sha256": plan.plan_sha256,
+                        "mode": "fast_purge"
+                    }
+                }
+            })
+            .to_string(),
+            Some(&data),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        mcp_resp["result"]["isError"],
+        Value::Bool(true),
+        "MCP reclaim_approved_plan MUST reject when keep_list.json is corrupt: {}",
+        mcp_resp
+    );
+    assert_eq!(
+        snapshot_dir_hashes(&target),
+        hashes_before,
+        "pinned target must survive byte-for-byte intact when keep_list.json is corrupt!"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 19. UNC device bypasses, reserved DOS names, OneDrive KFM, AppData\Programs
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn blocklist_and_mcp_reject_unc_device_bypasses_reserved_names_onedrive_and_programs() {
+    use buildreap_engine::load_and_verify_plan_file;
+
+    let must_block = [
+        // Extended-UNC device namespace & GLOBALROOT smuggling
+        r"\\?\UNC\.\PhysicalDrive0\part\sub",
+        r"\\?\UNC\?\GLOBALROOT\Device\HarddiskVolume1\Windows",
+        r"\\?\UNC\?\C:\DevWorkspace\target",
+        r"\\??\C:\DevWorkspace\target",
+        // Admin share trailing dot/space smuggling
+        r"\\server\C$.\proj\target",
+        r"\\server\C$ \proj\target",
+        r"\\server\ADMIN$.\proj\target",
+        r"\\server\IPC$ \pipe\sub",
+        // DOS reserved device names in any directory
+        r"C:\DevWorkspace\proj\CON",
+        r"C:\DevWorkspace\proj\NUL.txt",
+        r"C:\DevWorkspace\proj\AUX.json",
+        r"C:\DevWorkspace\proj\PRN",
+        r"C:\DevWorkspace\proj\COM1",
+        r"C:\DevWorkspace\proj\LPT9.dat",
+        // OneDrive Known Folder Move personal roots
+        r"C:\Users\example\OneDrive\Desktop",
+        r"C:\Users\example\OneDrive\Documents",
+        r"C:\Users\example\OneDrive\Pictures",
+        r"C:\Users\example\OneDrive - Acme Corp\Documents",
+        // Per-user installed apps under AppData\Local\Programs
+        r"C:\Users\example\AppData\Local\Programs\Ollama",
+        r"C:\Users\example\AppData\Local\Programs\uv",
+        r"C:\Users\example\AppData\Local\Programs\Claude-Code",
+        // Sensitive credential dirs outside C:\Users\<user>
+        r"D:\CustomHome\alice\.ssh\keys",
+        r"D:\Backups\work\.gnupg\private-keys-v1.d",
+        r"D:\Backups\work\.aws\credentials_dir",
+    ];
+
+    for p in must_block {
+        assert!(
+            validate_path_not_blocked(Path::new(p)).is_err(),
+            "SECURITY BYPASS: '{}' was NOT blocked by validate_path_not_blocked!",
+            p
+        );
+    }
+
+    // load_and_verify_plan_file MUST reject DOS reserved device names without hanging!
+    for dev in [r"C:\Temp\CON", r"C:\Temp\NUL.json", r"C:\Temp\AUX"] {
+        assert!(
+            load_and_verify_plan_file(Path::new(dev)).is_err(),
+            "load_and_verify_plan_file must reject reserved device path '{}'",
+            dev
+        );
+    }
+
+    // MCP save_plan_path MUST reject UNC device smuggling, admin share trailing dot, and DOS device names!
+    let tmp = tempdir().unwrap();
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    for evil_save in [
+        r"\\?\UNC\.\PhysicalDrive0\a\plan.json".to_string(),
+        r"\\server\C$.\tmp\plan.json".to_string(),
+        tmp.path().join("CON.json").to_string_lossy().to_string(),
+        tmp.path().join("NUL.json").to_string_lossy().to_string(),
+    ] {
+        let resp: Value = serde_json::from_str(
+            &handle_mcp_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 100,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "preview_cleanup_plan",
+                        "arguments": {
+                            "paths": [ws.to_string_lossy()],
+                            "save_plan_path": evil_save
+                        }
+                    }
+                })
+                .to_string(),
+                Some(&data),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            resp["result"]["isError"],
+            Value::Bool(true),
+            "MCP save_plan_path bypass for '{}': {}",
+            evil_save,
+            resp
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 20. Git repository containing .gguf & direct Git repo root plans MUST NOT wipe .git
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn git_repo_with_gguf_and_forged_git_root_plan_never_wipes_repository() {
+    use buildreap_engine::PlanEntry;
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace").join("lm-studio");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    // A developer Git repository living under an ancestor named `lm-studio` with a test .gguf!
+    let (repo, target) = create_stale_rust_project(&ws, "my_llm_repo", 45);
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src").join("main.rs"), "fn main() {}\n").unwrap();
+    fs::write(repo.join("tiny_fixture.gguf"), vec![0x11u8; 4096]).unwrap();
+    for p in [
+        repo.join(".git").join("HEAD"),
+        repo.join(".git"),
+        repo.join("src").join("main.rs"),
+        repo.join("src"),
+        repo.join("tiny_fixture.gguf"),
+        repo.clone(),
+    ] {
+        set_mtime_days_ago(&p, 45);
+    }
+
+    let mut opts = controlled_scan_opts(&ws, 14 * 86_400);
+    opts.include_ai_caches = true;
+    let report = scan(&opts);
+
+    assert!(
+        !report.items.iter().any(|i| i.path == repo),
+        "CRITICAL DATA-LOSS BUG: scanner emitted Git repository root {:?} as deletable candidate! items={:?}",
+        repo,
+        report.items
+    );
+    assert!(
+        report.items.iter().any(|i| i.path == target),
+        "scanner must still descend into repo and find build artifact target/"
+    );
+
+    // Even if a forged validly-signed plan targets the Git repo root directly,
+    // the engine MUST refuse to delete a directory containing `.git`!
+    let (mtime, fid, is_rep) = buildreap_engine::capture_root_identity(&repo).unwrap();
+    let forged = PlanEntry {
+        path: repo.clone(),
+        project_root: None,
+        rule_id: "ai-lm-studio-gguf".to_string(),
+        anchor_proof: "LM Studio GGUF model (tiny_fixture.gguf)".to_string(),
+        safety: SafetyClass::SafeStale,
+        expected_reclaimable_bytes: 4096,
+        expected_logical_bytes: 4096,
+        file_count: 1,
+        root_mtime_nanos: mtime,
+        root_file_id: fid,
+        is_reparse_point: is_rep,
+        rebuild_command: "none".to_string(),
+    };
+    let sha = compute_plan_sha256(std::slice::from_ref(&forged), 1);
+    let forged_plan = CleanupPlan {
+        schema_version: 1,
+        created_at_utc: "2026-12-25T00:00:00Z".to_string(),
+        mode_hint: CleanupMode::FastPurge,
+        total_expected_reclaimable_bytes: 4096,
+        entries: vec![forged],
+        plan_sha256: sha,
+    };
+    let res = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &forged_plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    );
+    match res {
+        Err(EngineError::BlockedPath { .. }) => {}
+        Ok(receipt) => {
+            assert_eq!(
+                receipt.succeeded_count, 0,
+                "forged plan targeting Git repo root must NOT delete it!"
+            );
+        }
+        Err(other) => panic!("expected BlockedPath for Git repo root, got {:?}", other),
+    }
+    assert!(repo.join(".git").join("HEAD").exists());
+    assert!(repo.join("src").join("main.rs").exists());
+}
+
+// ---------------------------------------------------------------------------
+// 21. Fail-open anchor, missing TOCTOU identity, i128::MIN overflow & dry-run parity
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn fail_open_anchor_missing_toctou_identity_i128_overflow_and_dry_run_parity() {
+    use buildreap_engine::{verify_anchor_still_present, PlanEntry};
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    let (proj, target) = create_stale_rust_project(&ws, "anchor_toctou", 45);
+    let (mtime, fid, _) = buildreap_engine::capture_root_identity(&target).unwrap();
+
+    // Case A: Empty / unparseable / traversal anchor_proof with project_root: Some(...) MUST NOT fail open!
+    for bad_proof in ["", "none", "anchor: ..", "anchor: .", "anchor: foo/bar"] {
+        let entry = PlanEntry {
+            path: target.clone(),
+            project_root: Some(proj.clone()),
+            rule_id: "rust-cargo-target".to_string(),
+            anchor_proof: bad_proof.to_string(),
+            safety: SafetyClass::SafeStale,
+            expected_reclaimable_bytes: 1024,
+            expected_logical_bytes: 1024,
+            file_count: 1,
+            root_mtime_nanos: mtime,
+            root_file_id: fid,
+            is_reparse_point: false,
+            rebuild_command: "cargo build".to_string(),
+        };
+        assert!(
+            verify_anchor_still_present(&entry).is_err(),
+            "FAIL-OPEN ANCHOR BYPASS: verify_anchor_still_present accepted '{}'",
+            bad_proof
+        );
+    }
+
+    // Case B: root_mtime_nanos = i128::MIN MUST NOT panic with arithmetic overflow!
+    let overflow_entry = PlanEntry {
+        path: target.clone(),
+        project_root: Some(proj.clone()),
+        rule_id: "rust-cargo-target".to_string(),
+        anchor_proof: "anchor: Cargo.toml + marker: target/CACHEDIR.TAG".to_string(),
+        safety: SafetyClass::SafeStale,
+        expected_reclaimable_bytes: 1024,
+        expected_logical_bytes: 1024,
+        file_count: 1,
+        root_mtime_nanos: i128::MIN,
+        root_file_id: fid,
+        is_reparse_point: false,
+        rebuild_command: "cargo build".to_string(),
+    };
+    let overflow_sha = compute_plan_sha256(std::slice::from_ref(&overflow_entry), 1);
+    let overflow_plan = CleanupPlan {
+        schema_version: 1,
+        created_at_utc: "2026-12-25T00:00:00Z".to_string(),
+        mode_hint: CleanupMode::FastPurge,
+        total_expected_reclaimable_bytes: 1024,
+        entries: vec![overflow_entry],
+        plan_sha256: overflow_sha,
+    };
+    let overflow_res = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &overflow_plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    );
+    match overflow_res {
+        Err(_) => {}
+        Ok(r) => assert_eq!(r.succeeded_count, 0, "i128::MIN mtime must be rejected"),
+    }
+    assert!(target.exists());
+
+    // Case C: Forged plan with root_file_id: None and root_mtime_nanos: 0 MUST NOT skip TOCTOU checks!
+    let null_id_entry = PlanEntry {
+        path: target.clone(),
+        project_root: Some(proj.clone()),
+        rule_id: "rust-cargo-target".to_string(),
+        anchor_proof: "anchor: Cargo.toml + marker: target/CACHEDIR.TAG".to_string(),
+        safety: SafetyClass::SafeStale,
+        expected_reclaimable_bytes: 1024,
+        expected_logical_bytes: 1024,
+        file_count: 1,
+        root_mtime_nanos: 0,
+        root_file_id: None,
+        is_reparse_point: false,
+        rebuild_command: "cargo build".to_string(),
+    };
+    let null_sha = compute_plan_sha256(std::slice::from_ref(&null_id_entry), 1);
+    let null_plan = CleanupPlan {
+        schema_version: 1,
+        created_at_utc: "2026-12-25T00:00:00Z".to_string(),
+        mode_hint: CleanupMode::FastPurge,
+        total_expected_reclaimable_bytes: 1024,
+        entries: vec![null_id_entry],
+        plan_sha256: null_sha,
+    };
+    let null_res = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &null_plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    );
+    match null_res {
+        Err(_) => {}
+        Ok(r) => assert_eq!(
+            r.succeeded_count, 0,
+            "forged plan with None file_id + 0 mtime MUST NOT bypass TOCTOU checks and delete target!"
+        ),
+    }
+    assert!(
+        target.exists(),
+        "target must survive forged plan missing TOCTOU identity"
+    );
+
+    // Case D: Dry-run vs real-run parity: removing Cargo.toml BEFORE build_dry_run_plan must fail at plan time!
+    let report = scan(&controlled_scan_opts(&ws, 14 * 86_400));
+    let item = report.items.iter().find(|i| i.path == target).unwrap().clone();
+    fs::remove_file(proj.join("Cargo.toml")).unwrap();
+    assert!(
+        build_dry_run_plan(&[item], CleanupMode::FastPurge, false).is_err(),
+        "build_dry_run_plan MUST reject candidate with missing anchor (dry-run vs real-run parity)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 22. Long-path (>260 chars) dry-run accuracy, \\?\ lock shield, Unity anchor, pin symmetry
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn long_path_dry_run_accuracy_extended_prefix_lock_unity_and_pin_symmetry() {
+    use buildreap_engine::is_path_pinned;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+    };
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    // Case A: Deep files inside target/ exceeding MAX_PATH (260 chars) MUST be counted in dry-run!
+    let (_proj_a, target_a) = create_stale_rust_project(&ws, "deep_target", 45);
+    let mut deep_rel = target_a.clone();
+    let mut deep_dirs = Vec::new();
+    for seg in [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "cccccccccccccccccccccccccccccccccccccccc",
+        "dddddddddddddddddddddddddddddddddddddddd",
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    ] {
+        deep_rel = deep_rel.join(seg);
+        deep_dirs.push(PathBuf::from(format!(r"\\?\{}", deep_rel.display())));
+    }
+    assert!(
+        deep_rel.to_string_lossy().len() > 265,
+        "expected path > 265 chars, got {}",
+        deep_rel.to_string_lossy().len()
+    );
+    let deep_ext = PathBuf::from(format!(r"\\?\{}", deep_rel.display()));
+    fs::create_dir_all(&deep_ext).unwrap();
+    let deep_file = deep_ext.join("deep_payload.rlib");
+    let payload_len: usize = 512 * 1024;
+    fs::write(&deep_file, vec![0x99u8; payload_len]).unwrap();
+    set_mtime_days_ago(&deep_file, 45);
+    for d in deep_dirs.iter().rev() {
+        set_mtime_days_ago(d, 45);
+    }
+    set_mtime_days_ago(&target_a, 45);
+
+    let report_a = scan(&controlled_scan_opts(&ws, 14 * 86_400));
+    let item_a = report_a
+        .items
+        .iter()
+        .find(|i| i.path == target_a)
+        .expect("deep_target detected");
+    assert!(
+        item_a.reclaimable_bytes >= payload_len as u64,
+        "DRY-RUN VS REAL-RUN MISMATCH: deep >260-char 512 KiB file was undercounted ({} bytes)!",
+        item_a.reclaimable_bytes
+    );
+    let plan_a =
+        build_dry_run_plan(std::slice::from_ref(item_a), CleanupMode::FastPurge, false).unwrap();
+    let receipt_a = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &plan_a,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    )
+    .unwrap();
+    assert_eq!(receipt_a.succeeded_count, 1);
+    assert!(!target_a.exists());
+
+    // Case B: Scanning via \\?\ extended prefix with exclusive lock on target\debug\.cargo-lock
+    // MUST still classify as LockedActive (not SafeStale due to forward slash in "debug/.cargo-lock")!
+    let (_proj_b, target_b) = create_stale_rust_project(&ws, "ext_lock_proj", 45);
+    let cargo_lock = target_b.join("debug").join(".cargo-lock");
+    let wide_lock = to_wide_null(&cargo_lock);
+    let lock_h = unsafe {
+        CreateFileW(
+            wide_lock.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(lock_h, INVALID_HANDLE_VALUE);
+    set_mtime_days_ago(&target_b, 45);
+
+    let ws_ext = PathBuf::from(format!(r"\\?\{}", ws.display()));
+    let report_b = scan(&controlled_scan_opts(&ws_ext, 14 * 86_400));
+    unsafe { CloseHandle(lock_h) };
+
+    let item_b = report_b
+        .items
+        .iter()
+        .find(|i| {
+            i.path
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(r"ext_lock_proj\target")
+        })
+        .expect("ext_lock_proj/target detected under \\\\?\\ root");
+    assert_eq!(
+        item_b.safety,
+        SafetyClass::LockedActive,
+        "ACTIVE-PROJECT SHIELD BYPASS on \\\\?\\ path: locked debug\\.cargo-lock was classified {:?}!",
+        item_b.safety
+    );
+
+    // Case C: Unity project under \\?\ root (subpath anchor ProjectSettings/ProjectVersion.txt)
+    // MUST pass scan, dry-run plan, and FastPurge cleanly!
+    let unity_proj = ws.join("UnityExtGame");
+    let unity_lib = unity_proj.join("Library");
+    fs::create_dir_all(unity_proj.join("ProjectSettings")).unwrap();
+    fs::create_dir_all(&unity_lib).unwrap();
+    let pv = unity_proj
+        .join("ProjectSettings")
+        .join("ProjectVersion.txt");
+    let adb = unity_lib.join("ArtifactDB");
+    fs::write(&pv, "m_EditorVersion: 6000.0.1f1\n").unwrap();
+    fs::write(&adb, vec![0x33u8; 8192]).unwrap();
+    for p in [&pv, &adb, &unity_proj.join("ProjectSettings"), &unity_lib, &unity_proj] {
+        set_mtime_days_ago(p, 45);
+    }
+    let report_u = scan(&controlled_scan_opts(&ws_ext, 14 * 86_400));
+    let item_u = report_u
+        .items
+        .iter()
+        .find(|i| i.rule_id == "unity-library")
+        .expect("Unity Library must be detected under \\\\?\\ root");
+    let plan_u =
+        build_dry_run_plan(std::slice::from_ref(item_u), CleanupMode::FastPurge, false).unwrap();
+    let receipt_u = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &plan_u,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        receipt_u.succeeded_count, 1,
+        "Unity \\\\?\\ cleanup failed: {:?}",
+        receipt_u.results
+    );
+    assert!(!unity_lib.exists());
+
+    // Case D: Project root ITSELF exceeding 270 chars (without \\?\ prefix)
+    // MUST succeed through scan, build_dry_run_plan, verify_anchor_still_present, and FastPurge,
+    // AND shield.rs MUST detect an exclusively locked .cargo-lock at > 270 chars!
+    let mut long_parent = ws.clone();
+    for seg in [
+        "long_segment_1111111111111111111111111111111111",
+        "long_segment_2222222222222222222222222222222222",
+        "long_segment_3333333333333333333333333333333333",
+        "long_segment_4444444444444444444444444444444444",
+        "long_segment_5555555555555555555555555555555555",
+    ] {
+        long_parent = long_parent.join(seg);
+    }
+    let long_proj = long_parent.join("long_rust_app");
+    let long_target = long_proj.join("target");
+    assert!(
+        long_proj.to_string_lossy().len() > 270,
+        "expected > 270 chars, got {}",
+        long_proj.to_string_lossy().len()
+    );
+    let long_proj_ext = PathBuf::from(format!(r"\\?\{}", long_proj.display()));
+    let long_target_ext = long_proj_ext.join("target");
+    fs::create_dir_all(&long_target_ext).unwrap();
+    let long_toml = long_proj_ext.join("Cargo.toml");
+    let long_tag = long_target_ext.join("CACHEDIR.TAG");
+    fs::write(&long_toml, "[package]\nname = \"l\"\n").unwrap();
+    fs::write(&long_tag, "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+
+    // First lock .cargo-lock at > 280 chars and verify Active-Project Shield detects it!
+    let long_lock_ext = long_target_ext.join(".cargo-lock");
+    let long_lock_wide = to_wide_null(&long_lock_ext);
+    let long_lock_h = unsafe {
+        CreateFileW(
+            long_lock_wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0, // exclusive lock
+            std::ptr::null(),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(long_lock_h, INVALID_HANDLE_VALUE);
+    for p in [&long_toml, &long_tag, &long_target_ext, &long_proj_ext] {
+        set_mtime_days_ago(p, 45);
+    }
+
+    let report_locked_long = scan(&controlled_scan_opts(&ws, 0));
+    unsafe { CloseHandle(long_lock_h) };
+    let _ = fs::remove_file(&long_lock_ext);
+
+    let item_locked_long = report_locked_long
+        .items
+        .iter()
+        .find(|i| i.path == long_target)
+        .expect("scanner must discover >270-char long-path project target");
+    assert_eq!(
+        item_locked_long.safety,
+        SafetyClass::LockedActive,
+        "ACTIVE-PROJECT SHIELD BYPASS at >270 chars: locked .cargo-lock classified as {:?}!",
+        item_locked_long.safety
+    );
+
+    // Re-backdate after removing lockfile and verify end-to-end plan + FastPurge at > 270 chars!
+    for p in [&long_toml, &long_tag, &long_target_ext, &long_proj_ext] {
+        set_mtime_days_ago(p, 45);
+    }
+    let report_l = scan(&controlled_scan_opts(&ws, 14 * 86_400));
+    let item_l = report_l
+        .items
+        .iter()
+        .find(|i| i.path == long_target)
+        .expect("scanner must discover >270-char long-path project target");
+    let plan_l =
+        build_dry_run_plan(std::slice::from_ref(item_l), CleanupMode::FastPurge, false).unwrap();
+    let receipt_l = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &plan_l,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        receipt_l.succeeded_count, 1,
+        "long-path project FastPurge failed: {:?}",
+        receipt_l.results
+    );
+    assert!(!long_target_ext.exists());
+
+    // Case E: is_path_pinned symmetry — pinning REAL path must match junction alias directly!
+    let real_ws = tmp.path().join("real_pin_ws");
+    let (_rp, _rt) = create_stale_rust_project(&real_ws, "sym_proj", 45);
+    let alias_ws = tmp.path().join("alias_pin_ws");
+    create_ntfs_junction(&alias_ws, &real_ws);
+    let keep_sym = add_keep_path(&real_ws, Some("real pin".to_string()), Some(&data)).unwrap();
+    assert!(
+        is_path_pinned(&alias_ws.join("sym_proj").join("target"), &keep_sym),
+        "is_path_pinned MUST match a junction alias when the canonical real path is pinned!"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 23. RecycleBin rejects UNC paths & >=248-char paths without mutating stubs
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn recycle_bin_rejects_unc_and_long_paths_without_mutating_nested_stubs() {
+    use buildreap_engine::PlanEntry;
+
+    let tmp = tempdir().unwrap();
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    // Case A: RecycleBin on UNC path must refuse explicitly (never silently permanently delete via SHFileOperationW)
+    let unc_entry = PlanEntry {
+        path: PathBuf::from(r"\\127.0.0.1\nonexistent_share\proj\target"),
+        project_root: Some(PathBuf::from(r"\\127.0.0.1\nonexistent_share\proj")),
+        rule_id: "rust-cargo-target".to_string(),
+        anchor_proof: "anchor: Cargo.toml + marker: target/CACHEDIR.TAG".to_string(),
+        safety: SafetyClass::SafeStale,
+        expected_reclaimable_bytes: 1024,
+        expected_logical_bytes: 1024,
+        file_count: 1,
+        root_mtime_nanos: 1_700_000_000_000_000_000,
+        root_file_id: Some((1, 2, 3)),
+        is_reparse_point: false,
+        rebuild_command: "cargo build".to_string(),
+    };
+    let unc_sha = compute_plan_sha256(std::slice::from_ref(&unc_entry), 1);
+    let unc_plan = CleanupPlan {
+        schema_version: 1,
+        created_at_utc: "2026-12-25T00:00:00Z".to_string(),
+        mode_hint: CleanupMode::RecycleBin,
+        total_expected_reclaimable_bytes: 1024,
+        entries: vec![unc_entry],
+        plan_sha256: unc_sha,
+    };
+    let unc_res = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &unc_plan,
+        CleanupMode::RecycleBin,
+        true,
+        Some(&data),
+        None,
+    );
+    match unc_res {
+        Err(err) => assert!(
+            err.to_string().to_ascii_lowercase().contains("unc")
+                || err.to_string().to_ascii_lowercase().contains("recycle"),
+            "expected explicit UNC RecycleBin refusal, got: {}",
+            err
+        ),
+        Ok(unc_receipt) => {
+            assert_eq!(unc_receipt.succeeded_count, 0);
+            assert!(
+                unc_receipt.results[0]
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("unc"),
+                "expected explicit UNC RecycleBin refusal, got: {}",
+                unc_receipt.results[0].message
+            );
+        }
+    }
+
+    // Case B: Long target path (>= 248 chars) with a nested junction stub in RecycleBin mode
+    // MUST refuse BEFORE unlinking the nested stub!
+    let (canary, before_hashes) = create_canary_dir(tmp.path());
+    let mut long_parent = tmp.path().join("rb_long");
+    for seg in [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "cccccccccccccccccccccccccccccccccccccccccc",
+        "dddddddddddddddddddddddddddddddddddddddddd",
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    ] {
+        long_parent = long_parent.join(seg);
+    }
+    let long_proj = long_parent.join("rb_proj");
+    let long_target = long_proj.join("target");
+    assert!(long_target.to_string_lossy().len() >= 248);
+
+    let long_proj_ext = PathBuf::from(format!(r"\\?\{}", long_proj.display()));
+    let long_target_ext = long_proj_ext.join("target");
+    fs::create_dir_all(&long_target_ext).unwrap();
+    fs::write(long_proj_ext.join("Cargo.toml"), "[package]\nname=\"rb\"\n").unwrap();
+    fs::write(long_target_ext.join("CACHEDIR.TAG"), "sig").unwrap();
+    let nested_stub = long_target_ext.join("stub_junc");
+    create_ntfs_junction(&nested_stub, &canary);
+    for p in [
+        &long_proj_ext.join("Cargo.toml"),
+        &long_target_ext.join("CACHEDIR.TAG"),
+        &long_target_ext,
+        &long_proj_ext,
+    ] {
+        set_mtime_days_ago(p, 45);
+    }
+
+    let report = scan(&controlled_scan_opts(&tmp.path().join("rb_long"), 14 * 86_400));
+    let item = report
+        .items
+        .iter()
+        .find(|i| i.path == long_target)
+        .expect("long target scanned");
+    let plan =
+        build_dry_run_plan(std::slice::from_ref(item), CleanupMode::RecycleBin, false).unwrap();
+    let receipt = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &plan,
+        CleanupMode::RecycleBin,
+        true,
+        Some(&data),
+        None,
+    )
+    .unwrap();
+    assert_eq!(receipt.succeeded_count, 0);
+    assert!(
+        fs::symlink_metadata(&nested_stub).is_ok(),
+        "failed RecycleBin on >=248-char path MUST NOT have mutated/unlinked nested stub before failing!"
+    );
+    assert_eq!(snapshot_dir_hashes(&canary), before_hashes);
+}
+
+// ---------------------------------------------------------------------------
+// 24. Concurrent TOCTOU race: ancestor junction repoint + subdir swap cannot escape
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn concurrent_toctou_ancestor_junction_repoint_and_subdir_swap_cannot_escape() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    let tmp = tempdir().unwrap();
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    let real_ws = tmp.path().join("real_race_ws");
+    let victim_ws = tmp.path().join("victim_race_ws");
+    let (_real_proj, real_target) = create_stale_rust_project(&real_ws, "race_proj", 45);
+    let (_victim_proj, victim_target) = create_stale_rust_project(&victim_ws, "race_proj", 45);
+
+    // Populate matching file layout in both real_target and victim_target so ANY escape deletes victim files!
+    for d in 0..40 {
+        let sub_name = format!("sub_{:02}", d);
+        let r_sub = real_target.join(&sub_name);
+        let v_sub = victim_target.join(&sub_name);
+        fs::create_dir_all(&r_sub).unwrap();
+        fs::create_dir_all(&v_sub).unwrap();
+        for f in 0..10 {
+            let fname = format!("file_{:02}.dat", f);
+            let rf = r_sub.join(&fname);
+            fs::write(&rf, vec![0xAAu8; 4096]).unwrap();
+            set_mtime_days_ago(&rf, 45);
+            fs::write(v_sub.join(&fname), vec![0xBBu8; 4096]).unwrap();
+        }
+        set_mtime_days_ago(&r_sub, 45);
+    }
+    set_mtime_days_ago(&real_target, 45);
+    let victim_hashes_before = snapshot_dir_hashes(&victim_ws);
+
+    // Access via ancestor junction `alias_ws -> real_ws`
+    let alias_ws = tmp.path().join("alias_race_ws");
+    create_ntfs_junction(&alias_ws, &real_ws);
+
+    let report = scan(&controlled_scan_opts(&alias_ws, 14 * 86_400));
+    let aliased_target = alias_ws.join("race_proj").join("target");
+    let item = report
+        .items
+        .iter()
+        .find(|i| i.path == aliased_target)
+        .expect("aliased race target found");
+    let plan =
+        build_dry_run_plan(std::slice::from_ref(item), CleanupMode::FastPurge, false).unwrap();
+
+    // Pre-create swap junctions BEFORE the race so the hostile thread swaps in microseconds
+    // via instant fs::rename (no slow cmd.exe spawn during the race!).
+    let swap_pool = tmp.path().join("swap_pool");
+    let moved_aside = tmp.path().join("moved_aside");
+    fs::create_dir_all(&swap_pool).unwrap();
+    fs::create_dir_all(&moved_aside).unwrap();
+
+    let victim_ws_junc = swap_pool.join("victim_ws_junc");
+    create_ntfs_junction(&victim_ws_junc, &victim_ws);
+
+    // Launch hostile race thread that triggers the EXACT microsecond fast_purge_entry enters
+    // the BFS loop (right when level-0 CACHEDIR.TAG disappears) and swaps `alias_ws -> victim_ws`!
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = Arc::clone(&stop);
+    let alias_clone = alias_ws.clone();
+    let trigger_file = real_target.join("CACHEDIR.TAG");
+    let moved_clone = moved_aside.clone();
+
+    let attacker = std::thread::spawn(move || {
+        // Wait until verify_root_identity_matches has passed and level-0 file deletion starts
+        while trigger_file.exists() && !stop_clone.load(Ordering::Relaxed) {
+            std::hint::spin_loop();
+        }
+        if !stop_clone.load(Ordering::Relaxed) {
+            let aside_alias = moved_clone.join("alias_old");
+            if fs::rename(&alias_clone, &aside_alias).is_ok() {
+                let _ = fs::rename(&victim_ws_junc, &alias_clone);
+            }
+        }
+    });
+
+    // Execute cleanup while hostile race is armed!
+    let _ = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = attacker.join();
+
+    // CRITICAL INVARIANT: 100% of victim_ws MUST survive byte-for-byte intact!
+    assert_eq!(
+        snapshot_dir_hashes(&victim_ws),
+        victim_hashes_before,
+        "TOCTOU ESCAPE DETECTED: hostile ancestor-junction repoint / subdir swap destroyed victim files!"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 25. Exclusively locked non-lockfile & read-only files never panic scanner or executor
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn locked_and_readonly_files_never_panic_scanner_or_executor() {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+    };
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    let (_proj, target) = create_stale_rust_project(&ws, "locked_nonlock", 45);
+    let ro_file = target.join("debug").join("readonly.rlib");
+    fs::write(&ro_file, vec![0x55u8; 4096]).unwrap();
+    let mut perms = fs::metadata(&ro_file).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&ro_file, perms).unwrap();
+    set_mtime_days_ago(&ro_file, 45);
+
+    let busy_file = target.join("debug").join("busy.dll");
+    let wide = to_wide_null(&busy_file);
+    let lock_h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0, // exclusive lock
+            std::ptr::null(),
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(lock_h, INVALID_HANDLE_VALUE);
+    set_mtime_days_ago(&target.join("debug"), 45);
+    set_mtime_days_ago(&target, 45);
+
+    let report = scan(&controlled_scan_opts(&ws, 0));
+    let item = report
+        .items
+        .iter()
+        .find(|i| i.path == target)
+        .expect("target scanned without panic");
+    let plan =
+        build_dry_run_plan(std::slice::from_ref(item), CleanupMode::FastPurge, false).unwrap();
+
+    // Execution against locked file MUST fail gracefully without panicking.
+    let locked_receipt = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    )
+    .unwrap();
+    assert_eq!(locked_receipt.succeeded_count, 0);
+    assert_eq!(locked_receipt.failed_count, 1);
+    assert!(busy_file.exists(), "exclusively locked file must remain");
+
+    unsafe { CloseHandle(lock_h) };
+
+    // Also verify a fresh project with read-only files purges cleanly without panicking.
+    let (_proj_ro, target_ro) = create_stale_rust_project(&ws, "readonly_proj", 45);
+    let ro_file2 = target_ro.join("debug").join("readonly_only.rlib");
+    fs::write(&ro_file2, vec![0x66u8; 4096]).unwrap();
+    let mut perms2 = fs::metadata(&ro_file2).unwrap().permissions();
+    perms2.set_readonly(true);
+    fs::set_permissions(&ro_file2, perms2).unwrap();
+    set_mtime_days_ago(&ro_file2, 45);
+    set_mtime_days_ago(&target_ro.join("debug"), 45);
+    set_mtime_days_ago(&target_ro, 45);
+
+    let report2 = scan(&controlled_scan_opts(&ws, 14 * 86_400));
+    let item2 = report2.items.iter().find(|i| i.path == target_ro).unwrap();
+    let plan2 =
+        build_dry_run_plan(std::slice::from_ref(item2), CleanupMode::FastPurge, false).unwrap();
+    let receipt2 = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &plan2,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        receipt2.succeeded_count, 1,
+        "read-only cleanup failed: {:?}",
+        receipt2.results
+    );
+    assert!(!target_ro.exists());
+}

@@ -1,6 +1,59 @@
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// Join a relative path string that may contain `/` or `\` onto `base` using native
+/// path separators, preventing invalid `/` inside Windows `\\?\` extended-length paths.
+pub(crate) fn join_rel_path(base: &Path, rel: &str) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for seg in rel.split(['/', '\\']) {
+        if !seg.is_empty() {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+/// Convert a path to an extended-length Windows `\\?\` path when needed (>= 240 chars)
+/// or normalize `/` to `\` when already `\\?\`-prefixed, so `std::fs` and Win32 APIs
+/// work reliably beyond `MAX_PATH` even when `LongPathsEnabled = 0`.
+#[cfg(windows)]
+pub(crate) fn win_fs_path(path: &Path) -> Cow<'_, Path> {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") {
+        if raw.contains('/') {
+            return Cow::Owned(PathBuf::from(raw.replace('/', "\\")));
+        }
+        return Cow::Borrowed(path);
+    }
+    if raw.len() >= 240 && path.is_absolute() && !raw.starts_with(r"\\.\") {
+        let unified = raw.replace('/', "\\");
+        let extended = if let Some(unc) = unified.strip_prefix(r"\\") {
+            format!(r"\\?\UNC\{}", unc)
+        } else {
+            format!(r"\\?\{}", unified)
+        };
+        return Cow::Owned(PathBuf::from(extended));
+    }
+    Cow::Borrowed(path)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn win_fs_path(path: &Path) -> Cow<'_, Path> {
+    Cow::Borrowed(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn to_win_extended_wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let fs_path = win_fs_path(path);
+    fs_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct DiskUsageStats {
@@ -48,7 +101,7 @@ pub(crate) fn meta_is_reparse(meta: &std::fs::Metadata) -> bool {
 ///   and zeroed sizes without descending.
 pub fn measure_path(root: &Path) -> DiskUsageStats {
     let mut stats = DiskUsageStats::default();
-    let root_meta = match std::fs::symlink_metadata(root) {
+    let root_meta = match std::fs::symlink_metadata(win_fs_path(root)) {
         Ok(m) => m,
         Err(_) => return stats,
     };
@@ -66,7 +119,7 @@ pub fn measure_path(root: &Path) -> DiskUsageStats {
         record_file(root, &root_meta, &mut stats, &mut multi_links);
     } else if root_meta.is_dir() {
         let mut top_subdirs = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(root) {
+        if let Ok(entries) = std::fs::read_dir(win_fs_path(root)) {
             for entry in entries.flatten() {
                 // `DirEntry::metadata()` on Windows reads directly from WIN32_FIND_DATAW
                 // without following symlinks/junctions and without issuing an extra syscall.
@@ -81,7 +134,7 @@ pub fn measure_path(root: &Path) -> DiskUsageStats {
                 if mtime > stats.newest_mtime_secs {
                     stats.newest_mtime_secs = mtime;
                 }
-                let child = entry.path();
+                let child = root.join(entry.file_name());
                 if meta.is_dir() {
                     top_subdirs.push(child);
                 } else if meta.is_file() {
@@ -118,7 +171,7 @@ fn measure_subtree_iterative(start: &Path) -> (DiskUsageStats, MultiLinkMap) {
     let mut stack = vec![start.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
-        let entries = match std::fs::read_dir(&dir) {
+        let entries = match std::fs::read_dir(win_fs_path(&dir)) {
             Ok(e) => e,
             Err(_) => continue,
         };
@@ -135,7 +188,7 @@ fn measure_subtree_iterative(start: &Path) -> (DiskUsageStats, MultiLinkMap) {
             if mtime > stats.newest_mtime_secs {
                 stats.newest_mtime_secs = mtime;
             }
-            let child = entry.path();
+            let child = dir.join(entry.file_name());
             if meta.is_dir() {
                 stack.push(child);
             } else if meta.is_file() {
@@ -269,24 +322,7 @@ pub fn system_time_to_epoch(time: Option<std::time::SystemTime>) -> i64 {
 
 #[cfg(windows)]
 fn to_wide_null(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    let raw = path.to_string_lossy();
-    let needs_extended = raw.len() >= 240 && !raw.starts_with(r"\\?\") && !raw.starts_with(r"\\.\");
-    if needs_extended && path.is_absolute() {
-        // Extended Win32 paths (`\\?\`) require backslashes; forward slashes fail with ERROR_INVALID_NAME.
-        let unified = raw.replace('/', "\\");
-        let extended = if let Some(unc) = unified.strip_prefix(r"\\") {
-            format!(r"\\?\UNC\{}", unc)
-        } else {
-            format!(r"\\?\{}", unified)
-        };
-        extended.encode_utf16().chain(std::iter::once(0)).collect()
-    } else {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
+    to_win_extended_wide(path)
 }
 
 #[cfg(windows)]

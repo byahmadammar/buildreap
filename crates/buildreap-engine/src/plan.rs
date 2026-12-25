@@ -1,8 +1,12 @@
-use crate::blocklist::{normalize_for_comparison, validate_path_not_blocked, volume_root_for};
+use crate::blocklist::{
+    is_unc_path, normalize_for_comparison, path_has_windows_reserved_device_name,
+    validate_path_not_blocked, volume_root_for,
+};
 use crate::keep_list::{atomic_write_file, is_path_pinned, load_keep_list};
 use crate::toctou_win32::{
-    capture_root_identity, fast_purge_entry, meta_is_reparse, query_free_space, recycle_bin_entry,
-    try_resolve_final_target_path_if_exists, verify_ancestor_chain_no_escape,
+    capture_root_identity, dir_contains_git_root, fast_purge_entry, meta_is_reparse,
+    query_free_space, recycle_bin_entry, try_resolve_final_target_path_if_exists,
+    verify_ancestor_chain_no_escape, verify_anchor_still_present,
 };
 use crate::{
     portable_data_dir, CleanupMode, CleanupPlan, CleanupReceipt, DriveSpaceDelta, EngineError,
@@ -112,6 +116,15 @@ fn check_entry_not_pinned(entry: &PlanEntry, keep_list: &KeepList) -> Result<(),
     // to defeat ancestor-junction and 8.3 short-name pin/blocklist bypasses.
     if let Some(resolved_target) = try_resolve_final_target_path_if_exists(&entry.path)? {
         validate_path_not_blocked(&resolved_target)?;
+        if dir_contains_git_root(&resolved_target) {
+            return Err(EngineError::BlockedPath {
+                path: entry.path.clone(),
+                reason: format!(
+                    "resolved target '{}' is a Git repository root containing `.git`",
+                    resolved_target.display()
+                ),
+            });
+        }
         if is_path_pinned(&resolved_target, keep_list) {
             return Err(EngineError::LockedOrUnsafe {
                 path: entry.path.clone(),
@@ -209,10 +222,17 @@ pub fn build_dry_run_plan(
             });
         }
 
-        // Fail fast during dry-run planning if any ancestor is a reparse escape or resolves to a blocked path.
+        // Fail fast during dry-run planning if target is a Git repository root, if any ancestor
+        // is a reparse escape/blocked path, or if the recorded project anchor is missing/invalid.
+        if dir_contains_git_root(&c.path) {
+            return Err(EngineError::BlockedPath {
+                path: c.path.clone(),
+                reason: "target directory is a Git repository root containing `.git`".to_string(),
+            });
+        }
         verify_ancestor_chain_no_escape(&c.path, c.project_root.as_deref())?;
 
-        entries.push(PlanEntry {
+        let entry = PlanEntry {
             path: c.path.clone(),
             project_root: c.project_root.clone(),
             rule_id: c.rule_id.clone(),
@@ -225,7 +245,9 @@ pub fn build_dry_run_plan(
             root_file_id,
             is_reparse_point,
             rebuild_command: c.rebuild_command.clone(),
-        });
+        };
+        verify_anchor_still_present(&entry)?;
+        entries.push(entry);
     }
 
     let entry_paths: Vec<&Path> = entries.iter().map(|e| e.path.as_path()).collect();
@@ -263,10 +285,21 @@ pub fn save_plan_to_file(plan: &CleanupPlan, out_path: &Path) -> Result<(), Engi
 /// Load a cleanup plan JSON file and verify its schema, bounds, and SHA-256 integrity hash.
 pub fn load_and_verify_plan_file(plan_path: &Path) -> Result<CleanupPlan, EngineError> {
     let raw_str = plan_path.to_string_lossy().replace('/', "\\");
-    if raw_str.starts_with(r"\\.\") {
+    if raw_str.starts_with(r"\\.\")
+        || raw_str.starts_with(r"\\??\")
+        || (raw_str.len() >= 10
+            && raw_str.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\unc\")
+            && matches!(&raw_str[8..10], r".\" | r"?\"))
+    {
         return Err(EngineError::BlockedPath {
             path: plan_path.to_path_buf(),
             reason: "Win32 device namespace paths are forbidden for plan files".to_string(),
+        });
+    }
+    if path_has_windows_reserved_device_name(plan_path) {
+        return Err(EngineError::BlockedPath {
+            path: plan_path.to_path_buf(),
+            reason: "Windows reserved DOS device names are forbidden for plan files".to_string(),
         });
     }
     let meta = fs::symlink_metadata(plan_path).map_err(|e| {
@@ -296,6 +329,23 @@ pub fn load_and_verify_plan_file(plan_path: &Path) -> Result<CleanupPlan, Engine
         )));
     }
 
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(plan_path)
+            .map_err(|e| {
+                EngineError::IoError(format!(
+                    "failed to open plan '{}': {}",
+                    plan_path.display(),
+                    e
+                ))
+            })?
+    };
+    #[cfg(not(windows))]
     let file = fs::File::open(plan_path).map_err(|e| {
         EngineError::IoError(format!(
             "failed to open plan '{}': {}",
@@ -303,6 +353,26 @@ pub fn load_and_verify_plan_file(plan_path: &Path) -> Result<CleanupPlan, Engine
             e
         ))
     })?;
+    // Re-verify opened handle metadata (eliminates symlink-swap TOCTOU between metadata and open).
+    let open_meta = file.metadata().map_err(|e| {
+        EngineError::IoError(format!(
+            "failed to inspect open plan handle '{}': {}",
+            plan_path.display(),
+            e
+        ))
+    })?;
+    if meta_is_reparse(&open_meta) {
+        return Err(EngineError::ReparseEscapeRejected {
+            path: plan_path.to_path_buf(),
+            detail: "plan file was swapped to a symlink or reparse point".to_string(),
+        });
+    }
+    if !open_meta.is_file() {
+        return Err(EngineError::ConfigError(format!(
+            "plan path '{}' is not a regular file",
+            plan_path.display()
+        )));
+    }
     let mut bytes = Vec::with_capacity(meta.len().min(MAX_PLAN_FILE_BYTES) as usize);
     file.take(MAX_PLAN_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
@@ -380,9 +450,21 @@ pub fn verify_plan_integrity(
     }
 
     let keep_list = load_keep_list(data_dir);
+    if let Some(ref warn) = keep_list.warning {
+        return Err(EngineError::ConfigError(format!(
+            "refusing cleanup while keep_list.json is unreadable or corrupt: {}",
+            warn
+        )));
+    }
 
     for entry in &plan.entries {
         validate_path_not_blocked(&entry.path)?;
+        if dir_contains_git_root(&entry.path) {
+            return Err(EngineError::BlockedPath {
+                path: entry.path.clone(),
+                reason: "target directory is a Git repository root containing `.git`".to_string(),
+            });
+        }
 
         if entry.is_reparse_point {
             return Err(EngineError::ReparseEscapeRejected {
@@ -530,6 +612,15 @@ pub fn execute_cleanup_plan<F: Fn(usize, usize, &Path) + Send + Sync>(
     data_dir: Option<&Path>,
     on_progress: Option<&F>,
 ) -> Result<CleanupReceipt, EngineError> {
+    if mode == CleanupMode::RecycleBin {
+        if let Some(unc_entry) = plan.entries.iter().find(|e| is_unc_path(&e.path)) {
+            return Err(EngineError::ConfigError(format!(
+                "RecycleBin mode is not supported for UNC network path '{}' (Windows Shell silently permanently deletes UNC paths); retry with FastPurge / --purge explicitly",
+                unc_entry.path.display()
+            )));
+        }
+    }
+
     verify_plan_integrity(plan, require_safe_stale_only, data_dir)?;
 
     let start = Instant::now();
@@ -563,6 +654,21 @@ pub fn execute_cleanup_plan<F: Fn(usize, usize, &Path) + Send + Sync>(
 
         // Live keep-list + canonical-path re-check right before deleting each entry
         let live_keep = load_keep_list(data_dir);
+        if let Some(ref warn) = live_keep.warning {
+            failed_count += 1;
+            results.push(EntryResult {
+                path: entry.path.clone(),
+                succeeded: false,
+                skipped_or_rejected: true,
+                bytes_reclaimed_estimate: 0,
+                files_removed: 0,
+                message: format!(
+                    "rejected before execution: keep_list.json is unreadable or corrupt ({})",
+                    warn
+                ),
+            });
+            continue;
+        }
         if let Err(pin_err) = check_entry_not_pinned(entry, &live_keep) {
             failed_count += 1;
             results.push(EntryResult {
