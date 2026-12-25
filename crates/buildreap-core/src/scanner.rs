@@ -1,18 +1,22 @@
-use crate::ai_bloat::{stable_item_id, try_match_ai_or_global_cache};
-use crate::disk_usage::{is_reparse_point, measure_path};
+use crate::ai_bloat::{
+    build_gguf_candidate_from_names, has_gguf_ext, stable_item_id, try_match_ai_or_global_cache,
+    CacheEnvOverrides,
+};
+use crate::disk_usage::{measure_path, meta_is_reparse};
 use crate::model::{
     CandidateItem, DriveSpaceInfo, SafetyClass, ScanOptions, ScanProgress, ScanReport,
 };
-use crate::rules::match_project_rule;
+use crate::rules::{match_project_rule, match_project_rule_anchor_only};
 use crate::shield::{
-    classify_candidate, compute_last_active_epoch_secs, detect_rebuild_command,
-    normalize_path_for_match, ActiveProcessSnapshot,
+    classify_candidate_with_norm_pins, compute_project_activity_epoch_secs, detect_rebuild_command,
+    merge_last_active_epoch_secs, normalize_path_for_match, path_starts_with_norm,
+    ActiveProcessSnapshot,
 };
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 struct ScanCounters {
@@ -20,22 +24,37 @@ struct ScanCounters {
     matches_found: AtomicU64,
     reclaimable_bytes: AtomicU64,
     seen_candidates: Mutex<HashSet<String>>,
-    seen_visited_dirs: Mutex<HashSet<String>>,
+    project_activity_cache: Mutex<HashMap<String, (i64, String)>>,
+    proc_snapshot: OnceLock<ActiveProcessSnapshot>,
+    env_overrides: CacheEnvOverrides,
+    pinned_keep_norm: Vec<String>,
     items: Mutex<Vec<CandidateItem>>,
     warnings: Mutex<Vec<String>>,
 }
 
 impl ScanCounters {
-    fn new() -> Self {
+    fn new(pinned_keep_paths: &[PathBuf]) -> Self {
+        let pinned_keep_norm = pinned_keep_paths
+            .iter()
+            .map(|p| normalize_path_for_match(p))
+            .collect();
         Self {
             dirs_visited: AtomicU64::new(0),
             matches_found: AtomicU64::new(0),
             reclaimable_bytes: AtomicU64::new(0),
             seen_candidates: Mutex::new(HashSet::new()),
-            seen_visited_dirs: Mutex::new(HashSet::new()),
+            project_activity_cache: Mutex::new(HashMap::new()),
+            proc_snapshot: OnceLock::new(),
+            env_overrides: CacheEnvOverrides::capture(),
+            pinned_keep_norm,
             items: Mutex::new(Vec::new()),
             warnings: Mutex::new(Vec::new()),
         }
+    }
+
+    fn proc_snapshot(&self) -> &ActiveProcessSnapshot {
+        self.proc_snapshot
+            .get_or_init(ActiveProcessSnapshot::capture)
     }
 
     fn record_candidate(&self, item: CandidateItem) -> Option<u64> {
@@ -58,13 +77,23 @@ impl ScanCounters {
         Some(reclaim)
     }
 
-    fn mark_dir_visited(&self, path: &Path) -> bool {
-        let key = normalize_path_for_match(path);
-        let mut seen = self
-            .seen_visited_dirs
+    fn cached_project_activity(&self, project_root: &Path) -> (i64, String) {
+        let key = normalize_path_for_match(project_root);
+        {
+            let cache = self
+                .project_activity_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = cache.get(&key) {
+                return hit.clone();
+            }
+        }
+        let computed = compute_project_activity_epoch_secs(project_root);
+        let mut cache = self
+            .project_activity_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        seen.insert(key)
+        cache.entry(key).or_insert_with(|| computed.clone()).clone()
     }
 
     fn push_warning(&self, msg: String) {
@@ -82,7 +111,7 @@ pub fn run_scan<F: Fn(ScanProgress) + Send + Sync>(
     let now_secs = chrono::Utc::now().timestamp();
     let max_depth = opts.max_depth.unwrap_or(usize::MAX);
 
-    let counters = ScanCounters::new();
+    let counters = ScanCounters::new(&opts.pinned_keep_paths);
 
     if opts.roots.is_empty() {
         return ScanReport {
@@ -99,9 +128,7 @@ pub fn run_scan<F: Fn(ScanProgress) + Send + Sync>(
         };
     }
 
-    let proc_snapshot = ActiveProcessSnapshot::capture();
-
-    let mut valid_roots = Vec::new();
+    let mut raw_valid_roots = Vec::new();
     for root in &opts.roots {
         if !root.exists() {
             counters.push_warning(format!("Scan root does not exist: {}", root.display()));
@@ -111,16 +138,20 @@ pub fn run_scan<F: Fn(ScanProgress) + Send + Sync>(
             counters.push_warning(format!("Scan root is not a directory: {}", root.display()));
             continue;
         }
-        valid_roots.push(root.clone());
+        raw_valid_roots.push(root.clone());
     }
+
+    // Prune exact duplicates and nested descendant roots up front so the walk operates
+    // over strictly disjoint directory trees without locking a global visited-dirs mutex.
+    let valid_roots = prune_overlapping_roots(raw_valid_roots);
 
     valid_roots.par_iter().for_each(|root| {
         scan_dir_recursive(
             root,
             0,
+            false,
             max_depth,
             now_secs,
-            &proc_snapshot,
             opts,
             &counters,
             on_progress,
@@ -172,21 +203,48 @@ pub fn run_scan<F: Fn(ScanProgress) + Send + Sync>(
     }
 }
 
+fn prune_overlapping_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut entries: Vec<(PathBuf, String, String)> = roots
+        .into_iter()
+        .map(|p| {
+            let lex = normalize_path_for_match(&p);
+            let canon = std::fs::canonicalize(&p)
+                .map(|c| normalize_path_for_match(&c))
+                .unwrap_or_else(|_| lex.clone());
+            (p, lex, canon)
+        })
+        .collect();
+    // Sort shortest normalized paths first so ancestors are always kept over descendants.
+    entries.sort_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| a.1.cmp(&b.1)));
+
+    let mut kept_lex: Vec<String> = Vec::new();
+    let mut kept_canon: Vec<String> = Vec::new();
+    let mut out: Vec<PathBuf> = Vec::new();
+
+    for (path, lex, canon) in entries {
+        if kept_lex.iter().any(|k| path_starts_with_norm(&lex, k))
+            || kept_canon.iter().any(|k| path_starts_with_norm(&canon, k))
+        {
+            continue;
+        }
+        kept_lex.push(lex);
+        kept_canon.push(canon);
+        out.push(path);
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
     dir: &Path,
     depth: usize,
+    dir_is_reparse: bool,
     max_depth: usize,
     now_secs: i64,
-    proc_snapshot: &ActiveProcessSnapshot,
     opts: &ScanOptions,
     counters: &ScanCounters,
     on_progress: Option<&F>,
 ) {
-    if !counters.mark_dir_visited(dir) {
-        return;
-    }
-
     let visited = counters.dirs_visited.fetch_add(1, Ordering::Relaxed) + 1;
     if let Some(cb) = on_progress {
         if visited == 1 || visited.is_multiple_of(24) {
@@ -207,24 +265,29 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
     }
 
     // Never descend into symlinks or NTFS junctions when walking scan roots.
-    if depth > 0 && is_reparse_point(dir) {
-        // Still allow matching a reparse-root project artifact ONLY so it surfaces as ReviewFirst!
-        if let Some((rule, proj_holder, proof)) = match_project_rule(dir, dir_name) {
+    if depth > 0 && dir_is_reparse {
+        // Match using ONLY dir_name + sibling anchor (NEVER traverse inside the reparse point!)
+        // so reparse-root project artifacts still surface as non-deletable ReviewFirst warnings.
+        if let Some((rule, proj_holder, proof)) = match_project_rule_anchor_only(dir, dir_name) {
             let proj_root = Some(proj_holder.0.as_path());
+            let proj_act = counters.cached_project_activity(&proj_holder.0);
             let (last_active_epoch_secs, active_source) =
-                compute_last_active_epoch_secs(proj_root, dir, 0);
+                merge_last_active_epoch_secs(Some(&proj_act), dir, 0);
             let age_secs = now_secs.saturating_sub(last_active_epoch_secs).max(0) as u64;
-            if let Some((safety, safety_reason, active_lock_detail)) = classify_candidate(
-                dir,
-                proj_root,
-                rule.category,
-                rule.ecosystem,
-                true,
-                age_secs,
-                &active_source,
-                proc_snapshot,
-                opts,
-            ) {
+            if let Some((safety, safety_reason, active_lock_detail)) =
+                classify_candidate_with_norm_pins(
+                    dir,
+                    proj_root,
+                    rule.category,
+                    rule.ecosystem,
+                    true,
+                    age_secs,
+                    &active_source,
+                    counters.proc_snapshot(),
+                    &counters.pinned_keep_norm,
+                    opts,
+                )
+            {
                 let item = CandidateItem {
                     id: stable_item_id(rule.id, dir),
                     path: dir.to_path_buf(),
@@ -254,10 +317,16 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
         return;
     }
 
-    // 1. Check AI model caches / global package caches / stale agent caches.
-    if let Some(maybe_item) =
-        try_match_ai_or_global_cache(dir, dir_name, now_secs, proc_snapshot, opts)
-    {
+    // 1. Check fast name-based AI model caches / global package caches / stale agent caches.
+    if let Some(maybe_item) = try_match_ai_or_global_cache(
+        dir,
+        dir_name,
+        now_secs,
+        &counters.proc_snapshot,
+        &counters.pinned_keep_norm,
+        &counters.env_overrides,
+        opts,
+    ) {
         if let Some(item) = maybe_item {
             let path_str = item.path.to_string_lossy().into_owned();
             if counters.record_candidate(item).is_some() {
@@ -277,26 +346,30 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
         return;
     }
 
-    // 2. Check project artifact rules (strict anchor + internal marker verification).
+    // 2. Check project artifact rules (strict anchor + internal marker verification, O(1) pre-filter).
     if depth > 0 {
         if let Some((rule, proj_holder, proof)) = match_project_rule(dir, dir_name) {
             let usage = measure_path(dir);
             let proj_root = Some(proj_holder.0.as_path());
+            let proj_act = counters.cached_project_activity(&proj_holder.0);
             let (last_active_epoch_secs, active_source) =
-                compute_last_active_epoch_secs(proj_root, dir, usage.newest_mtime_secs);
+                merge_last_active_epoch_secs(Some(&proj_act), dir, usage.newest_mtime_secs);
             let age_secs = now_secs.saturating_sub(last_active_epoch_secs).max(0) as u64;
 
-            if let Some((safety, safety_reason, active_lock_detail)) = classify_candidate(
-                dir,
-                proj_root,
-                rule.category,
-                rule.ecosystem,
-                usage.is_reparse_root,
-                age_secs,
-                &active_source,
-                proc_snapshot,
-                opts,
-            ) {
+            if let Some((safety, safety_reason, active_lock_detail)) =
+                classify_candidate_with_norm_pins(
+                    dir,
+                    proj_root,
+                    rule.category,
+                    rule.ecosystem,
+                    usage.is_reparse_root,
+                    age_secs,
+                    &active_source,
+                    counters.proc_snapshot(),
+                    &counters.pinned_keep_norm,
+                    opts,
+                )
+            {
                 let path_str = dir.to_string_lossy().into_owned();
                 let item = CandidateItem {
                     id: stable_item_id(rule.id, dir),
@@ -339,50 +412,98 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
         }
     }
 
-    if depth >= max_depth {
+    if depth >= max_depth && !opts.include_ai_caches {
         return;
     }
 
+    // 3. Single `read_dir` pass collecting both subdirectories AND direct `.gguf` files.
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
     };
 
-    let mut subdirs = Vec::new();
+    let collect_subdirs = depth < max_depth;
+    let check_gguf = opts.include_ai_caches;
+    let mut subdirs: Vec<(PathBuf, bool)> = Vec::new();
+    let mut direct_gguf_files = Vec::new();
+
     for entry in entries.flatten() {
-        let child = entry.path();
-        let Ok(ft) = entry.file_type() else {
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if ft.is_dir() || ft.is_symlink() {
-            // Skip plain file symlinks quickly.
-            if ft.is_dir() || is_dir_like_reparse(&child) {
-                subdirs.push(child);
+        let is_reparse = meta_is_reparse(&meta);
+        if is_reparse {
+            if collect_subdirs && is_dir_like_reparse_meta(&meta) {
+                subdirs.push((entry.path(), true));
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            if collect_subdirs {
+                subdirs.push((entry.path(), false));
+            }
+        } else if check_gguf && meta.is_file() {
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            if has_gguf_ext(&s) {
+                direct_gguf_files.push(s.into_owned());
             }
         }
     }
 
-    if subdirs.len() >= 2 && depth <= 3 {
-        subdirs.par_iter().for_each(|sub| {
+    // If direct `.gguf` files exist in this directory, emit as LM Studio / Local GGUF and stop.
+    if !direct_gguf_files.is_empty() {
+        if let Some(item) = build_gguf_candidate_from_names(
+            dir,
+            dir_name,
+            direct_gguf_files,
+            now_secs,
+            counters.proc_snapshot(),
+            &counters.pinned_keep_norm,
+            opts,
+        ) {
+            let path_str = item.path.to_string_lossy().into_owned();
+            if counters.record_candidate(item).is_some() {
+                if let Some(cb) = on_progress {
+                    cb(ScanProgress {
+                        dirs_visited: counters.dirs_visited.load(Ordering::Relaxed),
+                        matches_found: counters.matches_found.load(Ordering::Relaxed),
+                        reclaimable_bytes_so_far: counters
+                            .reclaimable_bytes
+                            .load(Ordering::Relaxed),
+                        current_path: path_str,
+                    });
+                }
+            }
+        }
+        return;
+    }
+
+    if !collect_subdirs || subdirs.is_empty() {
+        return;
+    }
+
+    if subdirs.len() >= 2 && depth <= 4 {
+        subdirs.par_iter().for_each(|(sub, is_rep)| {
             scan_dir_recursive(
                 sub,
                 depth + 1,
+                *is_rep,
                 max_depth,
                 now_secs,
-                proc_snapshot,
                 opts,
                 counters,
                 on_progress,
             );
         });
     } else {
-        for sub in subdirs {
+        for (sub, is_rep) in subdirs {
             scan_dir_recursive(
                 &sub,
                 depth + 1,
+                is_rep,
                 max_depth,
                 now_secs,
-                proc_snapshot,
                 opts,
                 counters,
                 on_progress,
@@ -391,24 +512,18 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
     }
 }
 
-fn is_dir_like_reparse(path: &Path) -> bool {
+fn is_dir_like_reparse_meta(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                let attrs = meta.file_attributes();
-                (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
-                    && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            }
-            Err(_) => false,
-        }
+        let attrs = meta.file_attributes();
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
+        let _ = meta;
         false
     }
 }
@@ -469,24 +584,19 @@ pub fn default_scan_roots() -> Vec<PathBuf> {
     dedup_paths(roots)
 }
 
-/// Discover default AI model cache & global package cache roots dynamically via
-/// environment variables (zero hardcoded usernames or literal user paths).
-pub fn default_ai_and_global_cache_roots() -> Vec<PathBuf> {
+/// Discover default local AI model & agent cache roots dynamically via environment variables.
+pub fn default_ai_cache_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from);
     let local_app = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let xdg_cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
 
-    // Explicit env overrides first.
     for var in [
         "HF_HOME",
+        "HF_HUB_CACHE",
+        "HUGGINGFACE_HUB_CACHE",
         "OLLAMA_MODELS",
-        "CARGO_HOME",
-        "PIP_CACHE_DIR",
-        "UV_CACHE_DIR",
-        "NPM_CONFIG_CACHE",
     ] {
         if let Some(val) = std::env::var_os(var) {
             let p = PathBuf::from(val);
@@ -497,24 +607,76 @@ pub fn default_ai_and_global_cache_roots() -> Vec<PathBuf> {
     }
 
     if let Some(ref h) = home {
-        const HOME_CACHES: &[&str] = &[
+        const HOME_AI_CACHES: &[&str] = &[
             ".cache/huggingface",
             ".cache/torch",
             ".cache/whisper",
             ".cache/sentence_transformers",
+            ".cache/lm-studio",
             ".cache/claude-code",
+            ".ollama",
+            ".lmstudio",
+        ];
+        for rel in HOME_AI_CACHES {
+            let p = h.join(rel);
+            if p.is_dir() {
+                roots.push(p);
+            }
+        }
+    }
+
+    if let Some(ref la) = local_app {
+        let ollama = la.join("Ollama");
+        if ollama.is_dir() {
+            roots.push(ollama);
+        }
+    }
+
+    dedup_paths(roots)
+}
+
+/// Discover default global package manager & build cache roots dynamically via environment variables.
+pub fn default_global_cache_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    let local_app = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let roaming_app = std::env::var_os("APPDATA").map(PathBuf::from);
+    let xdg_cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+
+    for var in [
+        "CARGO_HOME",
+        "PIP_CACHE_DIR",
+        "UV_CACHE_DIR",
+        "NPM_CONFIG_CACHE",
+        "PNPM_STORE_DIR",
+        "YARN_CACHE_FOLDER",
+        "NUGET_PACKAGES",
+        "GOCACHE",
+    ] {
+        if let Some(val) = std::env::var_os(var) {
+            let p = PathBuf::from(val);
+            if p.is_dir() {
+                roots.push(p);
+            }
+        }
+    }
+
+    if let Some(ref h) = home {
+        const HOME_GLOBAL_CACHES: &[&str] = &[
             ".cache/uv",
             ".cache/pip",
             ".cache/yarn",
             ".cache/ms-playwright",
-            ".ollama",
-            ".lmstudio",
             ".cargo",
             ".nuget",
             ".gradle",
             ".npm",
+            ".pnpm-store",
+            ".bun/install/cache",
         ];
-        for rel in HOME_CACHES {
+        for rel in HOME_GLOBAL_CACHES {
             let p = h.join(rel);
             if p.is_dir() {
                 roots.push(p);
@@ -528,9 +690,11 @@ pub fn default_ai_and_global_cache_roots() -> Vec<PathBuf> {
             "pip",
             "npm-cache",
             "pnpm",
+            "pnpm-store",
             "Yarn",
+            "NuGet",
             "ms-playwright",
-            "Ollama",
+            "go-build",
         ];
         for rel in LOCAL_CACHES {
             let p = la.join(rel);
@@ -540,12 +704,27 @@ pub fn default_ai_and_global_cache_roots() -> Vec<PathBuf> {
         }
     }
 
+    if let Some(ref ra) = roaming_app {
+        let npm_cache = ra.join("npm-cache");
+        if npm_cache.is_dir() {
+            roots.push(npm_cache);
+        }
+    }
+
     if let Some(ref xdg) = xdg_cache {
         if xdg.is_dir() {
             roots.push(xdg.clone());
         }
     }
 
+    dedup_paths(roots)
+}
+
+/// Discover default AI model cache & global package cache roots dynamically via
+/// environment variables (zero hardcoded usernames or literal user paths).
+pub fn default_ai_and_global_cache_roots() -> Vec<PathBuf> {
+    let mut roots = default_ai_cache_roots();
+    roots.extend(default_global_cache_roots());
     dedup_paths(roots)
 }
 

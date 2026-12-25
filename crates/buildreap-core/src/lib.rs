@@ -17,6 +17,14 @@ pub fn default_scan_roots() -> Vec<PathBuf> {
     scanner::default_scan_roots()
 }
 
+pub fn default_ai_cache_roots() -> Vec<PathBuf> {
+    scanner::default_ai_cache_roots()
+}
+
+pub fn default_global_cache_roots() -> Vec<PathBuf> {
+    scanner::default_global_cache_roots()
+}
+
 pub fn default_ai_and_global_cache_roots() -> Vec<PathBuf> {
     scanner::default_ai_and_global_cache_roots()
 }
@@ -523,5 +531,293 @@ mod tests {
         let lms = report.items.iter().find(|i| i.path == lms_dir).unwrap();
         assert_eq!(lms.safety, SafetyClass::SafeStale);
         assert_eq!(lms.ecosystem, "LM Studio");
+    }
+
+    #[test]
+    fn detects_modern_ai_and_global_cache_targets() {
+        let tmp = tempdir().unwrap();
+
+        // 1. `.ollama/models` (leading dot!)
+        let dot_ollama = tmp.path().join(".ollama").join("models");
+        fs::create_dir_all(dot_ollama.join("manifests").join("local").join("qwen")).unwrap();
+        fs::create_dir_all(dot_ollama.join("blobs")).unwrap();
+        fs::write(dot_ollama.join("blobs").join("sha256-aaa"), vec![1u8; 512]).unwrap();
+
+        // 2. HuggingFace Xet chunk cache (`huggingface/xet`)
+        let hf_xet = tmp.path().join("huggingface").join("xet");
+        fs::create_dir_all(hf_xet.join("chunk-cache")).unwrap();
+        fs::write(hf_xet.join("chunk-cache").join("chunk.bin"), vec![2u8; 512]).unwrap();
+
+        // 3. `.cache/uv` with modern versioned markers (`wheels-v6`, `simple-v16`)
+        let uv_cache = tmp.path().join(".cache").join("uv");
+        fs::create_dir_all(uv_cache.join("wheels-v6")).unwrap();
+        fs::write(uv_cache.join("wheels-v6").join("w.whl"), vec![3u8; 512]).unwrap();
+
+        // 4. `.cache/pip` with `http-v2`
+        let pip_cache = tmp.path().join(".cache").join("pip");
+        fs::create_dir_all(pip_cache.join("http-v2")).unwrap();
+        fs::write(pip_cache.join("http-v2").join("entry"), vec![4u8; 512]).unwrap();
+
+        // 5. Yarn Berry (`Yarn/Berry/cache`)
+        let yarn_berry = tmp.path().join("Yarn").join("Berry").join("cache");
+        fs::create_dir_all(&yarn_berry).unwrap();
+        fs::write(yarn_berry.join("lodash-npm.zip"), vec![5u8; 512]).unwrap();
+
+        // 6. `.pnpm-store`
+        let pnpm_store = tmp.path().join(".pnpm-store");
+        fs::create_dir_all(pnpm_store.join("v10")).unwrap();
+        fs::write(pnpm_store.join("v10").join("index"), vec![6u8; 512]).unwrap();
+
+        // 7. `.bun/install/cache`
+        let bun_cache = tmp.path().join(".bun").join("install").join("cache");
+        fs::create_dir_all(bun_cache.join("react@19.0.0@@@1")).unwrap();
+        fs::write(
+            bun_cache.join("react@19.0.0@@@1").join("pkg.tgz"),
+            vec![7u8; 512],
+        )
+        .unwrap();
+
+        // 8. `go-build`
+        let go_build = tmp.path().join("go-build");
+        fs::create_dir_all(go_build.join("00")).unwrap();
+        fs::write(go_build.join("trim.txt"), b"1700000000").unwrap();
+        fs::write(go_build.join("00").join("obj"), vec![8u8; 512]).unwrap();
+
+        // 9. Custom Cargo home registry cache (`my_cargo/registry/cache`)
+        let cargo_reg = tmp.path().join("my_cargo").join("registry").join("cache");
+        fs::create_dir_all(cargo_reg.join("index.crates.io-6f17d22bba15001f")).unwrap();
+        fs::write(
+            cargo_reg
+                .join("index.crates.io-6f17d22bba15001f")
+                .join("serde.crate"),
+            vec![9u8; 512],
+        )
+        .unwrap();
+
+        // 10. NuGet v3-cache (`NuGet/v3-cache`)
+        let nuget_v3 = tmp.path().join("NuGet").join("v3-cache");
+        fs::create_dir_all(&nuget_v3).unwrap();
+        fs::write(nuget_v3.join("index.json"), vec![10u8; 512]).unwrap();
+
+        let opts = ScanOptions {
+            roots: vec![tmp.path().to_path_buf()],
+            min_age_secs: 0,
+            include_ai_caches: true,
+            include_global_caches: true,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(8),
+        };
+        let report = scan(&opts);
+        let found_paths: Vec<&Path> = report.items.iter().map(|i| i.path.as_path()).collect();
+        for expected in [
+            dot_ollama.as_path(),
+            hf_xet.as_path(),
+            uv_cache.as_path(),
+            pip_cache.as_path(),
+            yarn_berry.as_path(),
+            pnpm_store.as_path(),
+            bun_cache.as_path(),
+            go_build.as_path(),
+            cargo_reg.as_path(),
+            nuget_v3.as_path(),
+        ] {
+            assert!(
+                found_paths.contains(&expected),
+                "expected {:?} to be detected; found: {:?}",
+                expected,
+                found_paths
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_and_duplicate_scan_roots_never_double_count() {
+        let tmp = tempdir().unwrap();
+        let proj = tmp.path().join("ws").join("app");
+        let target = proj.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(proj.join("Cargo.toml"), "[package]\nname=\"app\"\n").unwrap();
+        fs::write(target.join("CACHEDIR.TAG"), "Signature: test").unwrap();
+        fs::write(target.join("blob.bin"), vec![1u8; 4096]).unwrap();
+
+        let opts = ScanOptions {
+            roots: vec![
+                tmp.path().to_path_buf(),
+                tmp.path().join("ws"),
+                proj.clone(),
+                tmp.path().to_path_buf(),
+            ],
+            min_age_secs: 0,
+            include_ai_caches: false,
+            include_global_caches: false,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(8),
+        };
+        let report = scan(&opts);
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].path, target);
+    }
+
+    #[test]
+    fn cross_subdirectory_parallel_hardlink_dedup_is_exact() {
+        let tmp = tempdir().unwrap();
+        let cand = tmp.path().join("target");
+        let sub0 = cand.join("sub0");
+        let sub1 = cand.join("sub1");
+        let sub2 = cand.join("sub2");
+        let sub3 = cand.join("sub3");
+        for d in [&sub0, &sub1, &sub2, &sub3] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        // Cross-subdir intra-candidate hardlink (sub0/shared.bin <-> sub2/shared.bin)
+        let intra_a = sub0.join("shared.bin");
+        let intra_b = sub2.join("shared.bin");
+        fs::write(&intra_a, vec![0x11u8; 65_536]).unwrap();
+        fs::hard_link(&intra_a, &intra_b).unwrap();
+
+        // Unique file in sub3
+        fs::write(sub3.join("unique.bin"), vec![0x22u8; 32_768]).unwrap();
+
+        // External hardlink in sub1 pointing outside candidate
+        let ext_dir = tmp.path().join("ext_store");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let ext_src = ext_dir.join("pkg.bin");
+        fs::write(&ext_src, vec![0x33u8; 65_536]).unwrap();
+        fs::hard_link(&ext_src, sub1.join("ext_link.bin")).unwrap();
+
+        let stats = disk_usage::measure_path(&cand);
+        assert_eq!(stats.file_count, 4);
+        assert_eq!(stats.logical_bytes, 65_536 * 3 + 32_768);
+        assert_eq!(stats.physical_bytes, 65_536 * 2 + 32_768);
+        assert_eq!(stats.reclaimable_bytes, 65_536 + 32_768);
+        assert_eq!(stats.shared_hardlink_bytes, 65_536);
+        assert_eq!(stats.hardlinked_files, 1);
+    }
+
+    #[test]
+    fn rust_worktree_target_requires_cargo_toml_and_not_bare_git() {
+        let tmp = tempdir().unwrap();
+
+        // Non-Rust git repo with target/debug/deps must NOT match without Cargo.toml
+        let decoy = tmp.path().join("not_rust");
+        fs::create_dir_all(decoy.join(".git")).unwrap();
+        fs::create_dir_all(decoy.join("target").join("debug").join("deps")).unwrap();
+
+        // Real Rust worktree with .git + Cargo.toml + target/debug/deps MUST match with Cargo.toml anchor
+        let rust_wt = tmp.path().join("real_rust_wt");
+        fs::create_dir_all(rust_wt.join(".git")).unwrap();
+        fs::write(rust_wt.join("Cargo.toml"), "[package]\nname=\"wt\"\n").unwrap();
+        fs::create_dir_all(rust_wt.join("target").join("debug").join("deps")).unwrap();
+
+        let opts = ScanOptions {
+            roots: vec![tmp.path().to_path_buf()],
+            min_age_secs: 0,
+            include_ai_caches: false,
+            include_global_caches: false,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(6),
+        };
+        let report = scan(&opts);
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].path, rust_wt.join("target"));
+        assert!(report.items[0]
+            .anchor_proof
+            .starts_with("anchor: Cargo.toml"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reparse_root_and_junction_cycles_never_traverse_or_loop() {
+        use std::process::Command;
+
+        let tmp = tempdir().unwrap();
+        let canary = tmp.path().join("canary_outside");
+        fs::create_dir_all(&canary).unwrap();
+        fs::write(canary.join("secret.dat"), vec![0x99u8; 4096]).unwrap();
+
+        // 1. Rust project where target/ itself is an NTFS junction pointing to canary_outside
+        //    (which has NO CACHEDIR.TAG!) -> must still surface as ReviewFirst with 0 bytes.
+        let proj = tmp.path().join("ws").join("junc_proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("Cargo.toml"), "[package]\nname=\"jp\"\n").unwrap();
+        let target_junc = proj.join("target");
+        let st = Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &target_junc.to_string_lossy(),
+                &canary.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        // 2. Junction cycle inside project root + inside Ollama manifests
+        let cyc_proj = tmp.path().join("ws").join("cycle_proj");
+        fs::create_dir_all(cyc_proj.join("target")).unwrap();
+        fs::write(cyc_proj.join("Cargo.toml"), "[package]\nname=\"cp\"\n").unwrap();
+        fs::write(cyc_proj.join("target").join("CACHEDIR.TAG"), "sig").unwrap();
+        let proj_loop = cyc_proj.join("self_loop");
+        let st2 = Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &proj_loop.to_string_lossy(),
+                &cyc_proj.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st2.success());
+
+        let ollama = tmp.path().join("ws").join(".ollama").join("models");
+        let reg = ollama.join("manifests").join("registry.ollama.ai");
+        fs::create_dir_all(&reg).unwrap();
+        fs::create_dir_all(ollama.join("blobs")).unwrap();
+        let ollama_loop = reg.join("loop_back");
+        let st3 = Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &ollama_loop.to_string_lossy(),
+                &ollama.join("manifests").to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st3.success());
+
+        let opts = ScanOptions {
+            roots: vec![tmp.path().join("ws")],
+            min_age_secs: 0,
+            include_ai_caches: true,
+            include_global_caches: false,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(8),
+        };
+        let report = scan(&opts);
+
+        let junc_item = report
+            .items
+            .iter()
+            .find(|i| i.path == target_junc)
+            .expect("reparse-root project target should surface as ReviewFirst");
+        assert!(junc_item.is_reparse_root);
+        assert_eq!(junc_item.safety, SafetyClass::ReviewFirst);
+        assert_eq!(junc_item.logical_bytes, 0);
+        assert_eq!(junc_item.reclaimable_bytes, 0);
+        assert_eq!(junc_item.file_count, 0);
+
+        assert!(report
+            .items
+            .iter()
+            .any(|i| i.path == cyc_proj.join("target")));
+        assert!(report.items.iter().any(|i| i.path == ollama));
     }
 }

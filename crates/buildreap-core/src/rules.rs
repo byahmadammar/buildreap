@@ -1,7 +1,8 @@
+use crate::disk_usage::meta_is_reparse;
 use crate::model::{ArtifactCategory, RuleDescriptor};
 use std::path::Path;
 
-/// 74 verified artifact, global package cache, and AI model cache rules.
+/// 77 verified artifact, global package cache, and AI model cache rules.
 ///
 /// Every `ProjectArtifact` rule requires BOTH a sibling/parent anchor manifest
 /// AND at least one internal tool signature marker before matching, preventing
@@ -33,7 +34,7 @@ static RULES: &[RuleDescriptor] = &[
         display_name: "Cargo worktree target",
         category: ArtifactCategory::ProjectArtifact,
         target_dir_names: &["target"],
-        required_anchors: &[".git", "Cargo.toml"],
+        required_anchors: &["Cargo.toml"],
         internal_markers: &[
             "debug/.cargo-lock",
             "release/.cargo-lock",
@@ -746,14 +747,15 @@ static RULES: &[RuleDescriptor] = &[
         ecosystem: "uv",
         display_name: "uv global cache",
         category: ArtifactCategory::GlobalPackageCache,
-        target_dir_names: &["cache"],
-        required_anchors: &["uv"],
+        target_dir_names: &["cache", "uv"],
+        required_anchors: &["uv", ".cache"],
         internal_markers: &[
             "CACHEDIR.TAG",
-            "archive-v0",
-            "wheels-v3",
-            "wheels-v4",
-            "simple-v14",
+            "archive-v*",
+            "wheels-v*",
+            "simple-v*",
+            "sdists-v*",
+            "builds-v*",
         ],
         default_rebuild_hint: "uv sync",
     },
@@ -847,7 +849,27 @@ static RULES: &[RuleDescriptor] = &[
         internal_markers: &["chromium-*", "firefox-*", "webkit-*", "ffmpeg-*"],
         default_rebuild_hint: "npx playwright install",
     },
-    // --- AI Model Caches (5) ---
+    RuleDescriptor {
+        id: "global-bun-cache",
+        ecosystem: "Bun",
+        display_name: "Bun global install cache",
+        category: ArtifactCategory::GlobalPackageCache,
+        target_dir_names: &["cache"],
+        required_anchors: &[".bun"],
+        internal_markers: &["@*", "*.npm", "bun.lock"],
+        default_rebuild_hint: "bun install",
+    },
+    RuleDescriptor {
+        id: "global-go-build-cache",
+        ecosystem: "Go",
+        display_name: "Go build cache",
+        category: ArtifactCategory::GlobalPackageCache,
+        target_dir_names: &["go-build"],
+        required_anchors: &[],
+        internal_markers: &["README", "trim.txt", "00"],
+        default_rebuild_hint: "go build ./...",
+    },
+    // --- AI Model Caches (6) ---
     RuleDescriptor {
         id: "ai-huggingface-model",
         ecosystem: "HuggingFace",
@@ -856,6 +878,16 @@ static RULES: &[RuleDescriptor] = &[
         target_dir_names: &["models--*", "datasets--*", "spaces--*"],
         required_anchors: &[],
         internal_markers: &["blobs", "snapshots", "refs"],
+        default_rebuild_hint: "Re-downloaded automatically by huggingface_hub",
+    },
+    RuleDescriptor {
+        id: "ai-huggingface-xet",
+        ecosystem: "HuggingFace",
+        display_name: "HuggingFace Xet chunk cache",
+        category: ArtifactCategory::AiModelCache,
+        target_dir_names: &["xet"],
+        required_anchors: &["huggingface"],
+        internal_markers: &["chunk-cache", "staging", "logs"],
         default_rebuild_hint: "Re-downloaded automatically by huggingface_hub",
     },
     RuleDescriptor {
@@ -905,10 +937,15 @@ pub fn name_eq_ci(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// Match a filename against an exact name or simple glob pattern (`prefix*`, `*suffix`).
+/// Match a filename against an exact name or simple glob pattern (`prefix*`, `*suffix`, `*mid*`).
 /// UTF-8 safe: never slices strings at invalid byte boundaries on multi-byte filenames.
 pub fn pattern_matches_ci(name: &str, pattern: &str) -> bool {
-    if let Some(suffix) = pattern.strip_prefix('*') {
+    if let Some(inner) = pattern.strip_prefix('*').and_then(|s| s.strip_suffix('*')) {
+        !inner.is_empty()
+            && name
+                .to_ascii_lowercase()
+                .contains(&inner.to_ascii_lowercase())
+    } else if let Some(suffix) = pattern.strip_prefix('*') {
         name.len()
             .checked_sub(suffix.len())
             .and_then(|start| name.get(start..))
@@ -921,7 +958,12 @@ pub fn pattern_matches_ci(name: &str, pattern: &str) -> bool {
     }
 }
 
-/// Check if a sibling/parent anchor exists relative to `parent_dir`.
+/// Check if a path exists without following symlinks/junctions (rejects reparse points).
+fn exists_non_reparse(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| !meta_is_reparse(&meta))
+}
+
+/// Check if a sibling/parent anchor exists relative to `parent_dir` (never following reparse points).
 /// Returns the matched anchor proof string (e.g. `"Cargo.toml"`).
 pub fn find_matching_anchor(parent_dir: &Path, anchors: &[&str]) -> Option<String> {
     if anchors.is_empty() {
@@ -936,7 +978,15 @@ pub fn find_matching_anchor(parent_dir: &Path, anchors: &[&str]) -> Option<Strin
             continue;
         }
         let p = parent_dir.join(anchor);
-        if p.exists() {
+        // Reject intermediate reparse directory on subpath anchors (e.g. ProjectSettings).
+        if anchor.contains('/') || anchor.contains('\\') {
+            if let Some(sub_parent) = p.parent() {
+                if sub_parent != parent_dir && !exists_non_reparse(sub_parent) {
+                    continue;
+                }
+            }
+        }
+        if exists_non_reparse(&p) {
             return Some((*anchor).to_string());
         }
     }
@@ -948,6 +998,12 @@ pub fn find_matching_anchor(parent_dir: &Path, anchors: &[&str]) -> Option<Strin
     // Scan parent directory entries once for wildcard anchors like `*.csproj`, `*.sln`, `*.uproject`.
     let entries = std::fs::read_dir(parent_dir).ok()?;
     for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta_is_reparse(&meta) {
+            continue;
+        }
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy();
         for anchor in anchors {
@@ -959,7 +1015,7 @@ pub fn find_matching_anchor(parent_dir: &Path, anchors: &[&str]) -> Option<Strin
     None
 }
 
-/// Check if any internal signature marker exists inside `dir`.
+/// Check if any internal signature marker exists inside `dir` (never following reparse points).
 /// Returns the matched marker string (e.g. `"CACHEDIR.TAG"` or `"debug/.fingerprint"`).
 pub fn find_matching_marker(dir: &Path, markers: &[&str]) -> Option<String> {
     if markers.is_empty() {
@@ -973,7 +1029,14 @@ pub fn find_matching_marker(dir: &Path, markers: &[&str]) -> Option<String> {
             continue;
         }
         let p = dir.join(marker);
-        if p.exists() {
+        if marker.contains('/') || marker.contains('\\') {
+            if let Some(sub_parent) = p.parent() {
+                if sub_parent != dir && !exists_non_reparse(sub_parent) {
+                    continue;
+                }
+            }
+        }
+        if exists_non_reparse(&p) {
             return Some((*marker).to_string());
         }
     }
@@ -984,6 +1047,12 @@ pub fn find_matching_marker(dir: &Path, markers: &[&str]) -> Option<String> {
 
     let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta_is_reparse(&meta) {
+            continue;
+        }
         let file_name = entry.file_name();
         let name = file_name.to_string_lossy();
         for marker in markers {
@@ -995,6 +1064,70 @@ pub fn find_matching_marker(dir: &Path, markers: &[&str]) -> Option<String> {
     None
 }
 
+/// Fast O(1) pre-filter checking whether `dir_name` matches ANY `ProjectArtifact` rule target.
+/// Rejects 99%+ of non-artifact directories (`src`, `docs`, `components`, etc.) without looping over rules.
+pub fn is_known_project_target_dir(dir_name: &str) -> bool {
+    let lower = dir_name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "target"
+            | "dist"
+            | "node_modules"
+            | ".next"
+            | ".nuxt"
+            | ".output"
+            | ".turbo"
+            | ".vite"
+            | ".parcel-cache"
+            | ".svelte-kit"
+            | ".astro"
+            | ".angular"
+            | ".docusaurus"
+            | ".expo"
+            | ".nx"
+            | ".webpack"
+            | "storybook-static"
+            | ".vercel"
+            | ".cache"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".tox"
+            | ".nox"
+            | ".ipynb_checkpoints"
+            | "bin"
+            | "obj"
+            | ".vs"
+            | ".gradle"
+            | "build"
+            | "cmakefiles"
+            | "out"
+            | "cmake-build-debug"
+            | "cmake-build-release"
+            | "vcpkg_installed"
+            | "builddir"
+            | "bazel-out"
+            | ".dart_tool"
+            | "vendor"
+            | ".zig-cache"
+            | "zig-cache"
+            | "zig-out"
+            | "_build"
+            | "deps"
+            | "bundle"
+            | "library"
+            | "temp"
+            | "logs"
+            | "intermediate"
+            | "saved"
+            | "deriveddatacache"
+            | ".godot"
+    )
+}
+
 /// Attempt to match `dir` against `ProjectArtifact` rules only.
 /// Strictly requires:
 ///   1. dir name matches rule's `target_dir_names`
@@ -1004,6 +1137,9 @@ pub fn match_project_rule(
     dir: &Path,
     dir_name: &str,
 ) -> Option<(&'static RuleDescriptor, PathBufHolder, String)> {
+    if !is_known_project_target_dir(dir_name) {
+        return None;
+    }
     let parent = dir.parent()?;
 
     for rule in RULES {
@@ -1045,6 +1181,57 @@ pub fn match_project_rule(
         };
 
         let proof = format!("anchor: {} + marker: {}/{}", anchor, dir_name, marker);
+        return Some((rule, PathBufHolder(anchor_dir.to_path_buf()), proof));
+    }
+    None
+}
+
+/// Match a reparse-point root (symlink/NTFS junction) using ONLY its directory name and sibling
+/// project anchor — NEVER traversing into or reading inside the reparse point itself!
+pub fn match_project_rule_anchor_only(
+    dir: &Path,
+    dir_name: &str,
+) -> Option<(&'static RuleDescriptor, PathBufHolder, String)> {
+    if !is_known_project_target_dir(dir_name) {
+        return None;
+    }
+    let parent = dir.parent()?;
+
+    for rule in RULES {
+        if rule.category != ArtifactCategory::ProjectArtifact {
+            continue;
+        }
+        if !rule
+            .target_dir_names
+            .iter()
+            .any(|target| name_eq_ci(dir_name, target))
+        {
+            continue;
+        }
+
+        let anchor_dir = if rule.id == "ruby-bundle-vendor" {
+            let Some(parent_name) = parent.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name_eq_ci(parent_name, "vendor") {
+                continue;
+            }
+            match parent.parent() {
+                Some(gp) => gp,
+                None => continue,
+            }
+        } else {
+            parent
+        };
+
+        let Some(anchor) = find_matching_anchor(anchor_dir, rule.required_anchors) else {
+            continue;
+        };
+
+        let proof = format!(
+            "anchor: {} + marker: {}/<reparse-root-not-traversed>",
+            anchor, dir_name
+        );
         return Some((rule, PathBufHolder(anchor_dir.to_path_buf()), proof));
     }
     None

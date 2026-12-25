@@ -1,6 +1,6 @@
-use crate::disk_usage::system_time_to_epoch;
+use crate::disk_usage::{meta_is_reparse, system_time_to_epoch};
 use crate::model::{ArtifactCategory, RuleDescriptor, SafetyClass, ScanOptions};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path};
 
 /// Known developer/runtime executables tracked by the active-project shield.
 const TRACKED_PROCESS_NAMES: &[&str] = &[
@@ -102,19 +102,21 @@ impl ActiveProcessSnapshot {
 }
 
 /// Normalize a path string for case-insensitive prefix matching on Windows
-/// (handles `\\?\`, forward slashes, and trailing separators).
+/// (handles `\\?\`, mixed-case `\\?\UNC\`, forward slashes, and trailing separators).
 pub fn normalize_path_for_match(path: &Path) -> String {
     let raw = path.to_string_lossy();
-    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{}", rest)
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+    let unified_raw = raw.replace('/', "\\");
+    let stripped = if unified_raw.len() >= 8
+        && unified_raw.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\unc\")
+    {
+        format!(r"\\{}", &unified_raw[8..])
+    } else if let Some(rest) = unified_raw.strip_prefix(r"\\?\") {
         rest.to_string()
     } else {
-        raw.into_owned()
+        unified_raw
     };
 
-    let unified = stripped.replace('/', "\\");
-    let trimmed = unified.trim_end_matches('\\');
+    let trimmed = stripped.trim_end_matches('\\');
     if cfg!(windows) {
         if trimmed.len() == 2 && trimmed.ends_with(':') {
             format!("{}\\", trimmed.to_ascii_lowercase())
@@ -122,7 +124,10 @@ pub fn normalize_path_for_match(path: &Path) -> String {
             trimmed.to_ascii_lowercase()
         }
     } else {
-        unified.trim_end_matches('/').to_string()
+        stripped
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string()
     }
 }
 
@@ -142,29 +147,146 @@ pub fn path_starts_with_norm(child_norm: &str, ancestor_norm: &str) -> bool {
     }
 }
 
-pub fn is_pinned_path(
+pub fn is_pinned_path_norm(
     candidate_path: &Path,
     project_root: Option<&Path>,
-    pinned_keep_paths: &[PathBuf],
+    pinned_keep_norm: &[String],
 ) -> bool {
-    if pinned_keep_paths.is_empty() {
+    if pinned_keep_norm.is_empty() {
         return false;
     }
     let cand_norm = normalize_path_for_match(candidate_path);
     let proj_norm = project_root.map(normalize_path_for_match);
 
-    for keep in pinned_keep_paths {
-        let keep_norm = normalize_path_for_match(keep);
-        if path_starts_with_norm(&cand_norm, &keep_norm) {
+    for keep_norm in pinned_keep_norm {
+        if path_starts_with_norm(&cand_norm, keep_norm) {
             return true;
         }
         if let Some(ref p_norm) = proj_norm {
-            if path_starts_with_norm(p_norm, &keep_norm) {
+            if path_starts_with_norm(p_norm, keep_norm) {
                 return true;
             }
         }
     }
     false
+}
+
+/// Compute project-root-only last active timestamp (pure-Rust `.git` signals + 2-level working tree).
+/// Cacheable per `project_root` across multiple artifacts inside the same project.
+pub fn compute_project_activity_epoch_secs(project_root: &Path) -> (i64, String) {
+    let mut best = 0i64;
+    let mut source = String::new();
+
+    let git_dir = project_root.join(".git");
+    if let Ok(git_meta) = std::fs::symlink_metadata(&git_dir) {
+        if !meta_is_reparse(&git_meta) && git_meta.is_dir() {
+            // 1. .git/logs/HEAD (reflog timestamp + mtime)
+            let logs_head = git_dir.join("logs").join("HEAD");
+            if let Ok(meta) = std::fs::symlink_metadata(&logs_head) {
+                if !meta_is_reparse(&meta) && meta.is_file() {
+                    let mt = system_time_to_epoch(meta.modified().ok());
+                    if mt > best {
+                        best = mt;
+                        source = ".git/logs/HEAD".to_string();
+                    }
+                    if let Some(ts) = parse_git_reflog_latest_timestamp(&logs_head) {
+                        if ts > best {
+                            best = ts;
+                            source = ".git/logs/HEAD commit".to_string();
+                        }
+                    }
+                }
+            }
+
+            // 2. .git/HEAD and referenced branch file (guarded against path traversal / symlinks)
+            let head_path = git_dir.join("HEAD");
+            if let Ok(meta) = std::fs::symlink_metadata(&head_path) {
+                if !meta_is_reparse(&meta) && meta.is_file() {
+                    let mt = system_time_to_epoch(meta.modified().ok());
+                    if mt > best {
+                        best = mt;
+                        source = ".git/HEAD".to_string();
+                    }
+                    if let Ok(head_contents) = std::fs::read_to_string(&head_path) {
+                        if let Some(rel_ref) = head_contents.trim().strip_prefix("ref:") {
+                            let rel_trimmed = rel_ref.trim();
+                            let rel_path = Path::new(rel_trimmed);
+                            let safe_rel = !rel_trimmed.is_empty()
+                                && !rel_path.is_absolute()
+                                && !rel_path.components().any(|c| {
+                                    matches!(
+                                        c,
+                                        Component::ParentDir
+                                            | Component::RootDir
+                                            | Component::Prefix(_)
+                                    )
+                                });
+                            if safe_rel {
+                                let ref_path = git_dir.join(rel_path);
+                                if let Ok(rmeta) = std::fs::symlink_metadata(&ref_path) {
+                                    if !meta_is_reparse(&rmeta) && rmeta.is_file() {
+                                        let mt = system_time_to_epoch(rmeta.modified().ok());
+                                        if mt > best {
+                                            best = mt;
+                                            source = format!(".git/{}", rel_trimmed);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. .git/index mtime
+            let index_path = git_dir.join("index");
+            if let Ok(meta) = std::fs::symlink_metadata(&index_path) {
+                if !meta_is_reparse(&meta) && meta.is_file() {
+                    let mt = system_time_to_epoch(meta.modified().ok());
+                    if mt > best {
+                        best = mt;
+                        source = ".git/index".to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Working-tree source edits (2 levels deep, skipping heavy/generated dirs).
+    if let Some((wt_mtime, wt_file)) = newest_working_tree_mtime(project_root, 2) {
+        if wt_mtime > best {
+            best = wt_mtime;
+            source = format!("source edit ({})", wt_file);
+        }
+    }
+
+    (best, source)
+}
+
+/// Merge candidate mtime with precomputed project activity timestamp.
+pub fn merge_last_active_epoch_secs(
+    project_activity: Option<&(i64, String)>,
+    candidate_path: &Path,
+    candidate_newest_mtime: i64,
+) -> (i64, String) {
+    let mut best = candidate_newest_mtime;
+    let mut source = "artifact mtime".to_string();
+
+    if let Some((proj_mtime, proj_source)) = project_activity {
+        if *proj_mtime > best && !proj_source.is_empty() {
+            best = *proj_mtime;
+            source = proj_source.clone();
+        }
+    }
+
+    // Fallback to candidate dir mtime itself if still 0.
+    if best == 0 {
+        if let Ok(meta) = std::fs::symlink_metadata(candidate_path) {
+            best = system_time_to_epoch(meta.modified().ok());
+        }
+    }
+
+    (best, source)
 }
 
 /// Compute the newest "Last Active" Unix epoch seconds for a project/artifact using:
@@ -178,78 +300,8 @@ pub fn compute_last_active_epoch_secs(
     candidate_path: &Path,
     candidate_newest_mtime: i64,
 ) -> (i64, String) {
-    let mut best = candidate_newest_mtime;
-    let mut source = "artifact mtime".to_string();
-
-    if let Some(root) = project_root {
-        let git_dir = root.join(".git");
-        if git_dir.is_dir() {
-            // 1. .git/logs/HEAD (reflog timestamp + mtime)
-            let logs_head = git_dir.join("logs").join("HEAD");
-            if let Ok(meta) = std::fs::metadata(&logs_head) {
-                let mt = system_time_to_epoch(meta.modified().ok());
-                if mt > best {
-                    best = mt;
-                    source = ".git/logs/HEAD".to_string();
-                }
-            }
-            if let Some(ts) = parse_git_reflog_latest_timestamp(&logs_head) {
-                if ts > best {
-                    best = ts;
-                    source = ".git/logs/HEAD commit".to_string();
-                }
-            }
-
-            // 2. .git/HEAD and referenced branch file
-            let head_path = git_dir.join("HEAD");
-            if let Ok(meta) = std::fs::metadata(&head_path) {
-                let mt = system_time_to_epoch(meta.modified().ok());
-                if mt > best {
-                    best = mt;
-                    source = ".git/HEAD".to_string();
-                }
-            }
-            if let Ok(head_contents) = std::fs::read_to_string(&head_path) {
-                if let Some(rel_ref) = head_contents.trim().strip_prefix("ref:") {
-                    let ref_path = git_dir.join(rel_ref.trim());
-                    if let Ok(meta) = std::fs::metadata(&ref_path) {
-                        let mt = system_time_to_epoch(meta.modified().ok());
-                        if mt > best {
-                            best = mt;
-                            source = format!(".git/{}", rel_ref.trim());
-                        }
-                    }
-                }
-            }
-
-            // 3. .git/index mtime
-            let index_path = git_dir.join("index");
-            if let Ok(meta) = std::fs::metadata(&index_path) {
-                let mt = system_time_to_epoch(meta.modified().ok());
-                if mt > best {
-                    best = mt;
-                    source = ".git/index".to_string();
-                }
-            }
-        }
-
-        // 4. Working-tree source edits (2 levels deep, skipping heavy/generated dirs).
-        if let Some((wt_mtime, wt_file)) = newest_working_tree_mtime(root, 2) {
-            if wt_mtime > best {
-                best = wt_mtime;
-                source = format!("source edit ({})", wt_file);
-            }
-        }
-    }
-
-    // Fallback to candidate dir mtime itself if still 0.
-    if best == 0 {
-        if let Ok(meta) = std::fs::symlink_metadata(candidate_path) {
-            best = system_time_to_epoch(meta.modified().ok());
-        }
-    }
-
-    (best, source)
+    let proj_act = project_root.map(compute_project_activity_epoch_secs);
+    merge_last_active_epoch_secs(proj_act.as_ref(), candidate_path, candidate_newest_mtime)
 }
 
 fn parse_git_reflog_latest_timestamp(logs_head: &Path) -> Option<i64> {
@@ -279,17 +331,16 @@ fn newest_working_tree_mtime(root: &Path, max_depth: usize) -> Option<(i64, Stri
             if should_skip_for_activity_scan(&name) {
                 continue;
             }
-            let path = entry.path();
-            let meta = match std::fs::symlink_metadata(&path) {
+            let meta = match entry.metadata() {
                 Ok(m) => m,
                 Err(_) => continue,
             };
-            if meta.file_type().is_symlink() {
+            if meta_is_reparse(&meta) {
                 continue;
             }
             if meta.is_dir() {
                 if depth < max_depth {
-                    stack.push((path, depth + 1));
+                    stack.push((entry.path(), depth + 1));
                 }
             } else if meta.is_file() {
                 let mt = system_time_to_epoch(meta.modified().ok());
@@ -347,27 +398,35 @@ fn should_skip_for_activity_scan(name: &str) -> bool {
 }
 
 /// Probe known runtime lockfiles inside `candidate_path` with exclusive Win32 share mode (`0`).
+/// Scoped by ecosystem to avoid unnecessary Win32 metadata probes on unrelated artifacts
+/// (e.g., skipping `.cargo-lock` and `UnityLockfile` probes inside Python `__pycache__`).
 /// If a sharing/lock violation occurs, queries Restart Manager for the owning process name/PID.
-pub fn probe_candidate_locks(candidate_path: &Path) -> Option<String> {
+pub fn probe_candidate_locks(candidate_path: &Path, ecosystem: &str) -> Option<String> {
     #[cfg(windows)]
     {
-        const KNOWN_LOCKFILES: &[&str] = &[
-            ".cargo-lock",
-            ".cargo-build-lock",
-            "Cargo.toml.lock",
-            "debug/.cargo-lock",
-            "release/.cargo-lock",
-            "lock",
-            ".lock",
-            "UnityLockfile",
-            "Temp/UnityLockfile",
-            "package-lock.json.lock",
-            "file-access.bin.lock",
-        ];
+        let locks: &[&str] = match ecosystem {
+            "Rust" | "Cargo" => &[
+                ".cargo-lock",
+                ".cargo-build-lock",
+                "Cargo.toml.lock",
+                "debug/.cargo-lock",
+                "release/.cargo-lock",
+                "lock",
+                ".lock",
+            ],
+            "Unity" => &["UnityLockfile", "Temp/UnityLockfile", "lock", ".lock"],
+            "Node.js" | "npm" | "pnpm" | "Yarn" | "Bun" => &[
+                "package-lock.json.lock",
+                "file-access.bin.lock",
+                "lock",
+                ".lock",
+            ],
+            _ => &["lock", ".lock"],
+        };
 
-        for rel in KNOWN_LOCKFILES {
+        for rel in locks {
             let p = candidate_path.join(rel);
-            if p.is_file() {
+            if std::fs::symlink_metadata(&p).is_ok_and(|m| !meta_is_reparse(&m) && m.is_file()) {
                 if let Some(detail) = probe_exclusive_file_lock_windows(&p) {
                     return Some(detail);
                 }
@@ -377,7 +436,7 @@ pub fn probe_candidate_locks(candidate_path: &Path) -> Option<String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = candidate_path;
+        let _ = (candidate_path, ecosystem);
         None
     }
 }
@@ -404,10 +463,10 @@ pub fn venv_lacks_lockfile(candidate_path: &Path, project_root: Option<&Path>) -
     !PY_SPECS.iter().any(|f| root.join(f).is_file())
 }
 
-/// Classify a candidate according to the Active-Project Shield policy.
+/// Classify a candidate according to the Active-Project Shield policy using pre-normalized pins.
 /// Returns `None` only when `age_secs < opts.min_age_secs` and `!opts.include_recent_as_review`.
 #[allow(clippy::too_many_arguments)]
-pub fn classify_candidate(
+pub fn classify_candidate_with_norm_pins(
     candidate_path: &Path,
     project_root: Option<&Path>,
     category: ArtifactCategory,
@@ -416,10 +475,11 @@ pub fn classify_candidate(
     age_secs: u64,
     active_source: &str,
     proc_snapshot: &ActiveProcessSnapshot,
+    pinned_keep_norm: &[String],
     opts: &ScanOptions,
 ) -> Option<(SafetyClass, String, Option<String>)> {
     // 1. PinnedKeep has highest priority.
-    if is_pinned_path(candidate_path, project_root, &opts.pinned_keep_paths) {
+    if is_pinned_path_norm(candidate_path, project_root, pinned_keep_norm) {
         return Some((
             SafetyClass::PinnedKeep,
             "Protected by pinned keep list".to_string(),
@@ -428,7 +488,7 @@ pub fn classify_candidate(
     }
 
     // 2. Active locks / running in-tree processes.
-    let mut lock_detail = probe_candidate_locks(candidate_path);
+    let mut lock_detail = probe_candidate_locks(candidate_path, ecosystem);
     if lock_detail.is_none() {
         lock_detail = proc_snapshot.find_in_tree_lock(candidate_path, project_root);
     }
