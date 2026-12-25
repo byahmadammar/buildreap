@@ -2,7 +2,7 @@ use crate::blocklist::{normalize_for_comparison, validate_path_not_blocked, volu
 use crate::keep_list::{atomic_write_file, is_path_pinned, load_keep_list};
 use crate::toctou_win32::{
     capture_root_identity, fast_purge_entry, meta_is_reparse, query_free_space, recycle_bin_entry,
-    resolve_final_target_path, verify_ancestor_chain_no_escape,
+    try_resolve_final_target_path_if_exists, verify_ancestor_chain_no_escape,
 };
 use crate::{
     portable_data_dir, CleanupMode, CleanupPlan, CleanupReceipt, DriveSpaceDelta, EngineError,
@@ -12,6 +12,7 @@ use buildreap_core::{CandidateItem, SafetyClass};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -35,21 +36,45 @@ fn norm_path_is_ancestor_or_eq(ancestor_norm: &str, child_norm: &str) -> bool {
     }
 }
 
-/// Reject duplicate or overlapping ancestor/descendant entries so dry-run byte totals
-/// can never double-count and execution never deletes a parent before its child.
+/// Reject duplicate or overlapping ancestor/descendant entries (both lexically AND
+/// canonically when paths exist on disk) so dry-run byte totals can never double-count
+/// via ancestor junctions or 8.3 aliases and execution never deletes a parent before its child.
 fn validate_no_duplicate_or_overlapping_paths(paths: &[&Path]) -> Result<(), EngineError> {
-    let mut normalized: Vec<(String, &Path)> = paths
+    let mut lexical: Vec<(String, &Path)> = paths
         .iter()
         .map(|p| (normalize_for_comparison(p), *p))
         .collect();
-    normalized.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+    lexical.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
 
-    for i in 0..normalized.len() {
-        let (ref anc_norm, anc_path) = normalized[i];
-        for (child_norm, child_path) in &normalized[(i + 1)..] {
+    for i in 0..lexical.len() {
+        let (ref anc_norm, anc_path) = lexical[i];
+        for (child_norm, child_path) in &lexical[(i + 1)..] {
             if norm_path_is_ancestor_or_eq(anc_norm, child_norm) {
                 return Err(EngineError::ConfigError(format!(
                     "duplicate or overlapping cleanup plan paths: '{}' and '{}'",
+                    anc_path.display(),
+                    child_path.display()
+                )));
+            }
+        }
+    }
+
+    // Also detect canonical aliases (e.g. ancestor junction or 8.3 short-name pointing to
+    // the same target or an ancestor/descendant of another entry).
+    let mut canonical: Vec<(String, &Path)> = Vec::with_capacity(paths.len());
+    for &p in paths {
+        if let Some(resolved) = try_resolve_final_target_path_if_exists(p)? {
+            canonical.push((normalize_for_comparison(&resolved), p));
+        }
+    }
+    canonical.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+
+    for i in 0..canonical.len() {
+        let (ref anc_norm, anc_path) = canonical[i];
+        for (child_norm, child_path) in &canonical[(i + 1)..] {
+            if norm_path_is_ancestor_or_eq(anc_norm, child_norm) {
+                return Err(EngineError::ConfigError(format!(
+                    "canonically duplicate or overlapping cleanup plan paths: '{}' and '{}'",
                     anc_path.display(),
                     child_path.display()
                 )));
@@ -83,9 +108,9 @@ fn check_entry_not_pinned(entry: &PlanEntry, keep_list: &KeepList) -> Result<(),
         }
     }
 
-    // Also resolve canonical final paths when accessible on disk to defeat ancestor-junction pin bypasses.
-    if entry.path.symlink_metadata().is_ok() {
-        let resolved_target = resolve_final_target_path(&entry.path)?;
+    // Also resolve canonical final paths via extended-length Win32 handles (immune to MAX_PATH)
+    // to defeat ancestor-junction and 8.3 short-name pin/blocklist bypasses.
+    if let Some(resolved_target) = try_resolve_final_target_path_if_exists(&entry.path)? {
         validate_path_not_blocked(&resolved_target)?;
         if is_path_pinned(&resolved_target, keep_list) {
             return Err(EngineError::LockedOrUnsafe {
@@ -100,8 +125,7 @@ fn check_entry_not_pinned(entry: &PlanEntry, keep_list: &KeepList) -> Result<(),
     }
 
     if let Some(ref proj_root) = entry.project_root {
-        if proj_root.symlink_metadata().is_ok() {
-            let resolved_proj = resolve_final_target_path(proj_root)?;
+        if let Some(resolved_proj) = try_resolve_final_target_path_if_exists(proj_root)? {
             if is_path_pinned(&resolved_proj, keep_list) {
                 return Err(EngineError::LockedOrUnsafe {
                     path: entry.path.clone(),
@@ -272,13 +296,30 @@ pub fn load_and_verify_plan_file(plan_path: &Path) -> Result<CleanupPlan, Engine
         )));
     }
 
-    let bytes = fs::read(plan_path).map_err(|e| {
+    let file = fs::File::open(plan_path).map_err(|e| {
         EngineError::IoError(format!(
-            "failed to read plan '{}': {}",
+            "failed to open plan '{}': {}",
             plan_path.display(),
             e
         ))
     })?;
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_PLAN_FILE_BYTES) as usize);
+    file.take(MAX_PLAN_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            EngineError::IoError(format!(
+                "failed to read plan '{}': {}",
+                plan_path.display(),
+                e
+            ))
+        })?;
+    if (bytes.len() as u64) > MAX_PLAN_FILE_BYTES {
+        return Err(EngineError::ConfigError(format!(
+            "plan file '{}' exceeds maximum allowed size of {} bytes",
+            plan_path.display(),
+            MAX_PLAN_FILE_BYTES
+        )));
+    }
     let plan: CleanupPlan = serde_json::from_slice(&bytes).map_err(|e| {
         EngineError::ConfigError(format!(
             "failed to parse plan '{}': {}",

@@ -1589,3 +1589,164 @@ fn dry_run_accuracy_matches_physical_reclaim_and_leaves_disk_untouched() {
         "external pnpm store hardlink target must survive byte-for-byte intact"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 16. Pinning via an NTFS junction alias protects real path & second alias
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn junction_alias_pin_blocks_real_path_and_second_alias_end_to_end() {
+    use buildreap_engine::verify_plan_integrity;
+
+    let tmp = tempdir().unwrap();
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    let real_ws = tmp.path().join("real_workspace_dir");
+    let (_proj, real_target) = create_stale_rust_project(&real_ws, "secret_proj", 45);
+    let hashes_before = snapshot_dir_hashes(&real_target);
+
+    let alias_1 = tmp.path().join("alias_one");
+    let alias_2 = tmp.path().join("alias_two");
+    create_ntfs_junction(&alias_1, &real_ws);
+    create_ntfs_junction(&alias_2, &real_ws);
+
+    // Pin ONLY via junction alias_1!
+    let keep_list = add_keep_path(
+        &alias_1,
+        Some("pinned via junction".to_string()),
+        Some(&data),
+    )
+    .unwrap();
+
+    // Scanning the REAL path with keep_list populated must classify it as PinnedKeep
+    let mut real_opts = controlled_scan_opts(&real_ws, 14 * 86_400);
+    real_opts.pinned_keep_paths = keep_list.entries.iter().map(|e| e.path.clone()).collect();
+    let real_report = scan(&real_opts);
+    let real_item = real_report
+        .items
+        .iter()
+        .find(|i| i.path == real_target)
+        .expect("real target found");
+    assert_eq!(
+        real_item.safety,
+        SafetyClass::PinnedKeep,
+        "pinning via junction alias must mark real path PinnedKeep at scan time"
+    );
+
+    // Scanning through a SECOND junction alias_2 must ALSO classify as PinnedKeep
+    let mut alias2_opts = controlled_scan_opts(&alias_2, 14 * 86_400);
+    alias2_opts.pinned_keep_paths = keep_list.entries.iter().map(|e| e.path.clone()).collect();
+    let alias2_report = scan(&alias2_opts);
+    let alias2_item = alias2_report
+        .items
+        .iter()
+        .find(|i| i.path == alias_2.join("secret_proj").join("target"))
+        .expect("alias_2 target found");
+    assert_eq!(alias2_item.safety, SafetyClass::PinnedKeep);
+
+    // Even if a plan was built BEFORE the junction pin existed, verify_plan_integrity
+    // and execute_cleanup_plan MUST reject deleting the real path!
+    let unpinned_report = scan(&controlled_scan_opts(&real_ws, 14 * 86_400));
+    let unpinned_item = unpinned_report
+        .items
+        .iter()
+        .find(|i| i.path == real_target)
+        .unwrap();
+    let plan = build_dry_run_plan(
+        std::slice::from_ref(unpinned_item),
+        CleanupMode::FastPurge,
+        false,
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_plan_integrity(&plan, true, Some(&data)),
+        Err(EngineError::LockedOrUnsafe {
+            safety: SafetyClass::PinnedKeep,
+            ..
+        })
+    ));
+    assert!(matches!(
+        execute_cleanup_plan::<fn(usize, usize, &Path)>(
+            &plan,
+            CleanupMode::FastPurge,
+            true,
+            Some(&data),
+            None,
+        ),
+        Err(EngineError::LockedOrUnsafe {
+            safety: SafetyClass::PinnedKeep,
+            ..
+        })
+    ));
+    assert_eq!(
+        snapshot_dir_hashes(&real_target),
+        hashes_before,
+        "real target pinned via junction alias must survive byte-for-byte intact"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 17. Lexical project_root desync & canonical duplicate aliases are rejected
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn project_root_lexical_desync_and_canonical_duplicate_plan_rejected() {
+    use buildreap_engine::verify_ancestor_chain_no_escape;
+
+    let tmp = tempdir().unwrap();
+    let long_ws = tmp.path().join("very_long_canonical_workspace_directory");
+    let (real_proj, real_target) = create_stale_rust_project(&long_ws, "app_one", 45);
+
+    // Case A: Junction on project_root with forged canonical `project_root` argument
+    // must still be rejected by `verify_ancestor_chain_no_escape`!
+    let junc_proj = tmp.path().join("j_proj");
+    create_ntfs_junction(&junc_proj, &real_proj);
+    let err = verify_ancestor_chain_no_escape(&junc_proj.join("target"), Some(&real_proj))
+        .expect_err("mismatched lexical/canonical project_root must be rejected");
+    assert!(
+        matches!(err, EngineError::ReparseEscapeRejected { .. }),
+        "expected ReparseEscapeRejected, got {:?}",
+        err
+    );
+
+    // Case B: Short junction root `a` pointing deep inside `long_ws` passed alongside
+    // `long_ws` must NOT double-count during scan!
+    let short_junc = tmp.path().join("a");
+    create_ntfs_junction(&short_junc, &real_proj);
+    let mut multi_opts = controlled_scan_opts(&long_ws, 14 * 86_400);
+    multi_opts.roots = vec![short_junc.clone(), long_ws.clone()];
+    let report = scan(&multi_opts);
+    assert_eq!(
+        report.items.len(),
+        1,
+        "short junction alias + real ancestor root must emit 1 deduplicated item, got {:?}",
+        report.items
+    );
+
+    // Case C: Two separate CandidateItems aliasing the same directory via junction vs real path
+    // must be rejected by `build_dry_run_plan` so dry-run totals can never double-count!
+    let alias_ws = tmp.path().join("ws_link");
+    create_ntfs_junction(&alias_ws, &long_ws);
+    let r_real = scan(&controlled_scan_opts(&long_ws, 14 * 86_400));
+    let r_alias = scan(&controlled_scan_opts(&alias_ws, 14 * 86_400));
+    let item_real = r_real
+        .items
+        .iter()
+        .find(|i| i.path == real_target)
+        .unwrap()
+        .clone();
+    let item_alias = r_alias
+        .items
+        .iter()
+        .find(|i| i.path == alias_ws.join("app_one").join("target"))
+        .unwrap()
+        .clone();
+    let dup_err = build_dry_run_plan(&[item_real, item_alias], CleanupMode::FastPurge, false)
+        .expect_err("canonical duplicate plan entries must be rejected");
+    assert!(
+        matches!(dup_err, EngineError::ConfigError(_)),
+        "expected ConfigError for canonical duplicate entries, got {:?}",
+        dup_err
+    );
+}

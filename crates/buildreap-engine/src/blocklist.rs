@@ -69,6 +69,7 @@ const BLOCKED_USER_TOOL_ROOT_DIRS: &[&str] = &[
 /// Sensitive dotfiles and private key filenames rejected as direct deletion targets (lowercased).
 const BLOCKED_SENSITIVE_FILENAMES: &[&str] = &[
     ".env",
+    ".envrc",
     ".gitconfig",
     ".gitignore",
     ".gitmodules",
@@ -78,6 +79,9 @@ const BLOCKED_SENSITIVE_FILENAMES: &[&str] = &[
     ".netrc",
     "id_rsa",
     "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "authorized_keys",
 ];
 
 /// Pure single-purpose developer cache directories that Windows tools place directly
@@ -155,10 +159,48 @@ const BLOCKED_LOCKFILES: &[&str] = &[
 
 /// Source, config, project, key/secret, and documentation file extensions rejected as direct deletion targets.
 const BLOCKED_SOURCE_EXTENSIONS: &[&str] = &[
-    ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".cs", ".fs", ".vb", ".cpp", ".cc",
-    ".c", ".h", ".hpp", ".go", ".java", ".kt", ".scala", ".dart", ".php", ".rb", ".zig", ".ex",
-    ".exs", ".sql", ".toml", ".yaml", ".yml", ".json", ".md", ".sln", ".csproj", ".pem", ".key",
-    ".p12", ".pfx", ".kdbx",
+    ".rs",
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".py",
+    ".cs",
+    ".fs",
+    ".vb",
+    ".cpp",
+    ".cc",
+    ".c",
+    ".h",
+    ".hpp",
+    ".go",
+    ".java",
+    ".kt",
+    ".scala",
+    ".dart",
+    ".php",
+    ".rb",
+    ".zig",
+    ".ex",
+    ".exs",
+    ".sql",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".json",
+    ".md",
+    ".sln",
+    ".csproj",
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".kdbx",
+    ".ppk",
+    ".jks",
+    ".keystore",
 ];
 
 /// Strip Windows extended-length prefixes (`\\?\`, `\\?\UNC\`) and normalize slashes to `\`.
@@ -290,8 +332,11 @@ fn parse_windows_components(raw: &str) -> Result<(String, Vec<String>), &'static
             return Err("incomplete UNC path");
         }
         let share_lower = share.to_lowercase();
-        if matches!(share_lower.as_str(), "admin$" | "ipc$" | "print$") {
-            return Err("administrative UNC shares (ADMIN$, IPC$, PRINT$) are forbidden");
+        let is_drive_admin_share = share_lower.len() == 2
+            && share_lower.as_bytes()[0].is_ascii_alphabetic()
+            && share_lower.as_bytes()[1] == b'$';
+        if is_drive_admin_share || matches!(share_lower.as_str(), "admin$" | "ipc$" | "print$") {
+            return Err("administrative UNC shares (ADMIN$, IPC$, PRINT$, C$..Z$) are forbidden");
         }
         let rem = iter.next().unwrap_or("");
         (
@@ -317,6 +362,12 @@ fn parse_windows_components(raw: &str) -> Result<(String, Vec<String>), &'static
         }
         if seg.contains(':') {
             return Err("NTFS alternate data streams (':') are forbidden in cleanup paths");
+        }
+        if seg
+            .chars()
+            .any(|c| matches!(c, '*' | '?' | '<' | '>' | '"' | '|'))
+        {
+            return Err("wildcard or illegal Windows path characters are forbidden");
         }
         if seg.ends_with('.') || seg.ends_with(' ') {
             return Err("trailing '.' or space characters on path segments are forbidden");

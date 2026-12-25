@@ -2,7 +2,9 @@ use buildreap_core::{
     format_bytes, query_drive_space, scan, ArtifactCategory, CandidateItem, DriveSpaceInfo,
     SafetyClass, ScanOptions, ScanReport,
 };
-use buildreap_engine::{build_dry_run_plan, execute_cleanup_plan, CleanupMode, CleanupPlan};
+use buildreap_engine::{
+    build_dry_run_plan, execute_cleanup_plan, load_keep_list, CleanupMode, CleanupPlan,
+};
 use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -310,9 +312,20 @@ impl TuiState {
     }
 
     pub fn rescan(&mut self) {
+        let keep_list = load_keep_list(Some(&self.data_dir));
+        self.scan_opts.pinned_keep_paths = keep_list.entries.into_iter().map(|e| e.path).collect();
         self.report = scan(&self.scan_opts);
-        let valid_ids: HashSet<String> = self.report.items.iter().map(|i| i.id.clone()).collect();
-        self.selected_ids.retain(|id| valid_ids.contains(id));
+        let selectable_ids: HashSet<String> = self
+            .report
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(i.safety, SafetyClass::SafeStale | SafetyClass::ReviewFirst)
+                    && !i.is_reparse_root
+            })
+            .map(|i| i.id.clone())
+            .collect();
+        self.selected_ids.retain(|id| selectable_ids.contains(id));
         if let Some(root) = self.report.scanned_roots.first() {
             self.drive_info = query_drive_space(root);
         }
@@ -1456,5 +1469,43 @@ mod tests {
         assert_eq!(state.mode, CleanupMode::FastPurge);
         handle_key_event(&mut state, key(KeyCode::Char('q')));
         assert!(state.should_quit);
+    }
+
+    #[test]
+    fn tui_rescan_reloads_keep_list_and_prunes_pinned_from_selection() {
+        let (_tmp, mut state) = build_test_tui_state();
+        handle_key_event(&mut state, key(KeyCode::Char('a')));
+        assert_eq!(state.selected_ids.len(), 2);
+
+        let first_item = state
+            .report
+            .items
+            .iter()
+            .find(|i| state.selected_ids.contains(&i.id))
+            .expect("at least one selected item")
+            .clone();
+        let pin_target = first_item
+            .project_root
+            .as_deref()
+            .unwrap_or(first_item.path.as_path());
+        buildreap_engine::add_keep_path(
+            pin_target,
+            Some("external pin".to_string()),
+            Some(&state.data_dir),
+        )
+        .unwrap();
+
+        state.rescan();
+        assert!(
+            !state.selected_ids.contains(&first_item.id),
+            "newly pinned item must be pruned from selection after rescan"
+        );
+        let refreshed = state
+            .report
+            .items
+            .iter()
+            .find(|i| i.path == first_item.path)
+            .expect("pinned item still listed");
+        assert_eq!(refreshed.safety, SafetyClass::PinnedKeep);
     }
 }

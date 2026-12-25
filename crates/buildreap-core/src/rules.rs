@@ -958,6 +958,20 @@ pub fn pattern_matches_ci(name: &str, pattern: &str) -> bool {
     }
 }
 
+/// Check if a path exists without following symlinks/junctions (rejects reparse points),
+/// and matches the expected anchor kind (`Assets` must be a directory; all manifest anchors
+/// must be regular files, matching `verify_anchor_still_present` in `buildreap-engine`).
+fn anchor_matches_kind(path: &Path, expect_dir: bool) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        !meta_is_reparse(&meta)
+            && if expect_dir {
+                meta.is_dir()
+            } else {
+                meta.is_file()
+            }
+    })
+}
+
 /// Check if a path exists without following symlinks/junctions (rejects reparse points).
 fn exists_non_reparse(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| !meta_is_reparse(&meta))
@@ -986,7 +1000,8 @@ pub fn find_matching_anchor(parent_dir: &Path, anchors: &[&str]) -> Option<Strin
                 }
             }
         }
-        if exists_non_reparse(&p) {
+        let expect_dir = anchor.eq_ignore_ascii_case("Assets");
+        if anchor_matches_kind(&p, expect_dir) {
             return Some((*anchor).to_string());
         }
     }
@@ -1001,7 +1016,7 @@ pub fn find_matching_anchor(parent_dir: &Path, anchors: &[&str]) -> Option<Strin
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if meta_is_reparse(&meta) {
+        if meta_is_reparse(&meta) || !meta.is_file() {
             continue;
         }
         let file_name = entry.file_name();

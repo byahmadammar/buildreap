@@ -14,6 +14,7 @@ use std::sync::OnceLock;
 /// Captured once per scan so directory traversal never contends on process env locks.
 #[derive(Debug, Default)]
 pub struct CacheEnvOverrides {
+    hf_home: Option<String>,
     ollama_models: Option<String>,
     uv_cache_dir: Option<String>,
     pip_cache_dir: Option<String>,
@@ -35,6 +36,7 @@ impl CacheEnvOverrides {
             }
             Some(normalize_path_for_match(Path::new(&val)))
         }
+        let hf_home = read_norm("HF_HOME");
         let ollama_models = read_norm("OLLAMA_MODELS");
         let uv_cache_dir = read_norm("UV_CACHE_DIR");
         let pip_cache_dir = read_norm("PIP_CACHE_DIR");
@@ -44,7 +46,8 @@ impl CacheEnvOverrides {
         let cargo_home = read_norm("CARGO_HOME");
         let nuget_packages = read_norm("NUGET_PACKAGES");
         let gocache = read_norm("GOCACHE");
-        let has_any = ollama_models.is_some()
+        let has_any = hf_home.is_some()
+            || ollama_models.is_some()
             || uv_cache_dir.is_some()
             || pip_cache_dir.is_some()
             || npm_config_cache.is_some()
@@ -54,6 +57,7 @@ impl CacheEnvOverrides {
             || nuget_packages.is_some()
             || gocache.is_some();
         Self {
+            hf_home,
             ollama_models,
             uv_cache_dir,
             pip_cache_dir,
@@ -178,8 +182,11 @@ pub fn try_match_ai_or_global_cache(
         ));
     }
 
-    // 1b. HuggingFace Xet chunk cache (`huggingface/xet`)
-    if name_lower == "xet" && parent_lower == "huggingface" {
+    // 1b. HuggingFace Xet chunk cache (`huggingface/xet` or `$HF_HOME/xet`)
+    if name_lower == "xet"
+        && (parent_lower == "huggingface"
+            || CacheEnvOverrides::matches_parent(&env_overrides.hf_home, dir))
+    {
         if let Some(m) = find_matching_marker(dir, &["chunk-cache", "staging", "logs"]) {
             if !opts.include_ai_caches {
                 return Some(None);

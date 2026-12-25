@@ -150,6 +150,7 @@ pub fn path_starts_with_norm(child_norm: &str, ancestor_norm: &str) -> bool {
 pub fn is_pinned_path_norm(
     candidate_path: &Path,
     project_root: Option<&Path>,
+    is_reparse_root: bool,
     pinned_keep_norm: &[String],
 ) -> bool {
     if pinned_keep_norm.is_empty() {
@@ -168,6 +169,37 @@ pub fn is_pinned_path_norm(
             }
         }
     }
+
+    // Also check canonical target/project paths (only when keep_list is non-empty and
+    // target itself is NOT a reparse root) so scanning through an ancestor junction or
+    // 8.3 short name still respects pins on the real path at scan time.
+    if !is_reparse_root {
+        if let Ok(canon) = std::fs::canonicalize(candidate_path) {
+            let canon_norm = normalize_path_for_match(&canon);
+            if canon_norm != cand_norm
+                && pinned_keep_norm
+                    .iter()
+                    .any(|k| path_starts_with_norm(&canon_norm, k))
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(proj) = project_root {
+        if std::fs::symlink_metadata(proj).is_ok_and(|m| !meta_is_reparse(&m)) {
+            if let Ok(canon_proj) = std::fs::canonicalize(proj) {
+                let canon_proj_norm = normalize_path_for_match(&canon_proj);
+                if proj_norm.as_deref() != Some(canon_proj_norm.as_str())
+                    && pinned_keep_norm
+                        .iter()
+                        .any(|k| path_starts_with_norm(&canon_proj_norm, k))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
     false
 }
 
@@ -479,7 +511,12 @@ pub fn classify_candidate_with_norm_pins(
     opts: &ScanOptions,
 ) -> Option<(SafetyClass, String, Option<String>)> {
     // 1. PinnedKeep has highest priority.
-    if is_pinned_path_norm(candidate_path, project_root, pinned_keep_norm) {
+    if is_pinned_path_norm(
+        candidate_path,
+        project_root,
+        is_reparse_root,
+        pinned_keep_norm,
+    ) {
         return Some((
             SafetyClass::PinnedKeep,
             "Protected by pinned keep list".to_string(),

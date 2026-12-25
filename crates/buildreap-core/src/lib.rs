@@ -124,6 +124,14 @@ mod tests {
                     "project rule {} must require anchor manifest",
                     rule.id
                 );
+                for dir_name in rule.target_dir_names {
+                    assert!(
+                        rules::is_known_project_target_dir(dir_name),
+                        "is_known_project_target_dir must accept '{}' for rule '{}'",
+                        dir_name,
+                        rule.id
+                    );
+                }
             }
         }
     }
@@ -819,5 +827,38 @@ mod tests {
             .iter()
             .any(|i| i.path == cyc_proj.join("target")));
         assert!(report.items.iter().any(|i| i.path == ollama));
+    }
+
+    #[test]
+    fn directory_named_like_file_anchor_is_not_matched() {
+        let tmp = tempdir().unwrap();
+
+        // A directory named `app.py` (NOT a file!) next to `__pycache__/x.pyc` must NOT match.
+        let fake_py = tmp.path().join("fake_py");
+        fs::create_dir_all(fake_py.join("app.py")).unwrap();
+        fs::create_dir_all(fake_py.join("__pycache__")).unwrap();
+        fs::write(fake_py.join("__pycache__").join("x.pyc"), b"pyc").unwrap();
+
+        // A directory named `Cargo.toml` (NOT a file!) next to `target/CACHEDIR.TAG` must NOT match.
+        let fake_rs = tmp.path().join("fake_rs");
+        fs::create_dir_all(fake_rs.join("Cargo.toml")).unwrap();
+        fs::create_dir_all(fake_rs.join("target")).unwrap();
+        fs::write(fake_rs.join("target").join("CACHEDIR.TAG"), "sig").unwrap();
+
+        let opts = ScanOptions {
+            roots: vec![tmp.path().to_path_buf()],
+            min_age_secs: 0,
+            include_ai_caches: false,
+            include_global_caches: false,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(6),
+        };
+        let report = scan(&opts);
+        assert!(
+            report.items.is_empty(),
+            "directories masquerading as manifest file anchors must not match: {:?}",
+            report.items
+        );
     }
 }

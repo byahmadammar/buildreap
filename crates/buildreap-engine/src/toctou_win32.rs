@@ -522,6 +522,16 @@ mod win {
         Ok((mtime_nanos, Some(file_id), is_reparse))
     }
 
+    /// Capture `(is_dir, is_reparse_point)` using extended-length no-follow handle open
+    /// (immune to `MAX_PATH` limits and never follows symlinks or junctions).
+    fn capture_root_kind(path: &Path) -> Result<(bool, bool), EngineError> {
+        let guard = open_no_follow(path)?;
+        let info = get_file_info(guard.0, path)?;
+        let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let is_reparse = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        Ok((is_dir, is_reparse))
+    }
+
     /// Resolve the canonical Win32 final path of `path` (expanding all ancestor junctions,
     /// symlinks, and 8.3 short names) after confirming `path` itself is NOT a reparse point.
     pub fn resolve_final_target_path(path: &Path) -> Result<PathBuf, EngineError> {
@@ -540,6 +550,55 @@ mod win {
             }
         })?;
         Ok(PathBuf::from(clean))
+    }
+
+    /// Resolve the canonical Win32 final path of `path` when `path` exists on disk,
+    /// returning `Ok(None)` ONLY when the target genuinely does not exist (`ERROR_FILE_NOT_FOUND`
+    /// or `ERROR_PATH_NOT_FOUND`). Reparse targets and inaccessible targets still fail closed.
+    pub fn try_resolve_final_target_path_if_exists(
+        path: &Path,
+    ) -> Result<Option<PathBuf>, EngineError> {
+        const ERROR_PATH_NOT_FOUND: u32 = 3;
+        let wide = to_extended_wide(path)?;
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                return Ok(None);
+            }
+            return Err(EngineError::IoError(format!(
+                "CreateFileW failed for '{}' (Win32 error {})",
+                path.display(),
+                err
+            )));
+        }
+        let guard = HandleGuard(handle);
+        let info = get_file_info(guard.0, path)?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(EngineError::ReparseEscapeRejected {
+                path: path.to_path_buf(),
+                detail: "target root has FILE_ATTRIBUTE_REPARSE_POINT set".to_string(),
+            });
+        }
+        drop(guard);
+        let final_raw = open_follow_for_final_path(path)?;
+        let clean = normalize_windows_display_path(Path::new(&final_raw)).map_err(|r| {
+            EngineError::BlockedPath {
+                path: path.to_path_buf(),
+                reason: format!("resolved path '{}' invalid: {}", final_raw, r),
+            }
+        })?;
+        Ok(Some(PathBuf::from(clean)))
     }
 
     /// Walk ancestors from volume root down to `target`'s parent verifying no intermediate
@@ -574,6 +633,24 @@ mod win {
                 format!("{}\\", p)
             }
         });
+
+        // Enforce lexical containment: when `project_root` is declared, `target`'s parent
+        // must lexically be `project_root` or inside it. Prevents bypassing the
+        // `inside_or_at_project` reparse check by supplying a mismatched/canonical `project_root`.
+        if let (Some(proj), Some(p), Some(pref)) = (project_root, &proj_norm_cmp, &proj_sep_prefix)
+        {
+            let parent_lex_cmp = normalize_for_comparison(&parent);
+            if parent_lex_cmp != *p && !parent_lex_cmp.starts_with(pref) {
+                return Err(EngineError::ReparseEscapeRejected {
+                    path: target.to_path_buf(),
+                    detail: format!(
+                        "target parent '{}' is not lexically inside project root '{}'",
+                        parent.display(),
+                        proj.display()
+                    ),
+                });
+            }
+        }
 
         // Build ancestor list from volume root down to target's parent (inclusive)
         let mut ancestors: Vec<PathBuf> = Vec::new();
@@ -649,8 +726,7 @@ mod win {
             let resolved_via_parent = PathBuf::from(&parent_clean).join(leaf);
             validate_path_not_blocked(&resolved_via_parent)?;
         }
-        if target.symlink_metadata().is_ok() {
-            let resolved_target = resolve_final_target_path(target)?;
+        if let Some(resolved_target) = try_resolve_final_target_path_if_exists(target)? {
             validate_path_not_blocked(&resolved_target)?;
         }
 
@@ -882,20 +958,15 @@ mod win {
         let (_, expected_file_id) = verify_root_identity_matches(entry)?;
 
         // Check if target is actually a single regular file (rare, e.g. orphaned .gguf model)
-        let root_meta = std::fs::symlink_metadata(&entry.path).map_err(|e| {
-            EngineError::IoError(format!(
-                "metadata failed for '{}': {}",
-                entry.path.display(),
-                e
-            ))
-        })?;
-        if meta_is_reparse(&root_meta) {
+        // using extended-length Win32 handle inspection (immune to MAX_PATH limits).
+        let (root_is_dir, root_is_reparse) = capture_root_kind(&entry.path)?;
+        if root_is_reparse {
             return Err(EngineError::ReparseEscapeRejected {
                 path: entry.path.clone(),
                 detail: "target root is a symlink/reparse point".to_string(),
             });
         }
-        if root_meta.is_file() {
+        if !root_is_dir {
             delete_file_wide(&entry.path)?;
             return Ok((1, 0));
         }
@@ -1083,21 +1154,15 @@ mod win {
         verify_anchor_still_present(entry)?;
         let (_, expected_file_id) = verify_root_identity_matches(entry)?;
 
-        let root_meta = std::fs::symlink_metadata(&entry.path).map_err(|e| {
-            EngineError::IoError(format!(
-                "metadata failed for '{}': {}",
-                entry.path.display(),
-                e
-            ))
-        })?;
-        if meta_is_reparse(&root_meta) {
+        let (root_is_dir, root_is_reparse) = capture_root_kind(&entry.path)?;
+        if root_is_reparse {
             return Err(EngineError::ReparseEscapeRejected {
                 path: entry.path.clone(),
                 detail: "target root is a reparse point / symlink".to_string(),
             });
         }
 
-        let (stubs_unlinked, direct_root_modified) = if root_meta.is_dir() {
+        let (stubs_unlinked, direct_root_modified) = if root_is_dir {
             unlink_reparse_stubs_recursive(&entry.path)?
         } else {
             (0, false)
@@ -1213,6 +1278,35 @@ mod unix_stub {
         })
     }
 
+    pub fn try_resolve_final_target_path_if_exists(
+        path: &Path,
+    ) -> Result<Option<PathBuf>, EngineError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta_is_reparse(&meta) {
+                    return Err(EngineError::ReparseEscapeRejected {
+                        path: path.to_path_buf(),
+                        detail: "target root is a symlink".to_string(),
+                    });
+                }
+                let canon = std::fs::canonicalize(path).map_err(|e| {
+                    EngineError::IoError(format!(
+                        "canonicalize failed for '{}': {}",
+                        path.display(),
+                        e
+                    ))
+                })?;
+                Ok(Some(canon))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(EngineError::IoError(format!(
+                "metadata failed for '{}': {}",
+                path.display(),
+                e
+            ))),
+        }
+    }
+
     pub fn verify_ancestor_chain_no_escape(
         target: &Path,
         _project_root: Option<&Path>,
@@ -1260,11 +1354,11 @@ mod unix_stub {
 #[cfg(windows)]
 pub use win::{
     capture_root_identity, fast_purge_entry, recycle_bin_entry, resolve_final_target_path,
-    verify_ancestor_chain_no_escape,
+    try_resolve_final_target_path_if_exists, verify_ancestor_chain_no_escape,
 };
 
 #[cfg(not(windows))]
 pub use unix_stub::{
     capture_root_identity, fast_purge_entry, recycle_bin_entry, resolve_final_target_path,
-    verify_ancestor_chain_no_escape,
+    try_resolve_final_target_path_if_exists, verify_ancestor_chain_no_escape,
 };

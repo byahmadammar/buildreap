@@ -40,6 +40,9 @@ const BLOCKED_PLAN_ROOT_DIRS: &[&str] = &[
     "windows",
     "program files",
     "program files (x86)",
+    "progra~1",
+    "progra~2",
+    "progra~3",
     "programdata",
     "$recycle.bin",
     "system volume information",
@@ -52,7 +55,9 @@ const BLOCKED_PLAN_ROOT_DIRS: &[&str] = &[
     "onedrivetemp",
 ];
 
-const BLOCKED_PLAN_SEGMENTS: &[&str] = &[".git", ".ssh", ".gnupg", ".aws", ".kube"];
+const BLOCKED_PLAN_SEGMENTS: &[&str] = &[
+    ".git", ".ssh", ".gnupg", ".aws", ".kube", ".azure", ".gcloud", ".docker",
+];
 
 const ERR_PARSE_ERROR: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
@@ -689,6 +694,25 @@ fn validate_save_plan_path(raw: &str, data_dir: Option<&Path>) -> Result<PathBuf
         .or_else(|| unified.strip_prefix(r"\\?\").map(str::to_string))
         .unwrap_or(unified);
 
+    if let Some(unc_rest) = stripped.strip_prefix(r"\\") {
+        let mut parts = unc_rest.split('\\');
+        let server = parts.next().unwrap_or("");
+        let share = parts.next().unwrap_or("");
+        if server.is_empty() || share.is_empty() {
+            return Err("rejected 'save_plan_path': incomplete UNC path".to_string());
+        }
+        let share_lower = share.to_ascii_lowercase();
+        let is_drive_admin_share = share_lower.len() == 2
+            && share_lower.as_bytes()[0].is_ascii_alphabetic()
+            && share_lower.as_bytes()[1] == b'$';
+        if is_drive_admin_share || matches!(share_lower.as_str(), "admin$" | "ipc$" | "print$") {
+            return Err(format!(
+                "rejected 'save_plan_path': administrative UNC share '{}' is forbidden",
+                share
+            ));
+        }
+    }
+
     let path = PathBuf::from(&stripped);
     if !path.is_absolute() {
         return Err("rejected 'save_plan_path': path must be absolute".to_string());
@@ -715,6 +739,14 @@ fn validate_save_plan_path(raw: &str, data_dir: Option<&Path>) -> Result<PathBuf
                 if s.contains(':') {
                     return Err(format!(
                         "rejected 'save_plan_path': alternate data stream ':' forbidden in '{}'",
+                        s
+                    ));
+                }
+                if s.chars()
+                    .any(|c| matches!(c, '*' | '?' | '<' | '>' | '"' | '|'))
+                {
+                    return Err(format!(
+                        "rejected 'save_plan_path': illegal/wildcard character in '{}'",
                         s
                     ));
                 }
@@ -842,6 +874,35 @@ fn validate_save_plan_path(raw: &str, data_dir: Option<&Path>) -> Result<PathBuf
             return Err(format!(
                 "rejected 'save_plan_path': parent directory '{}' does not exist",
                 parent.display()
+            ));
+        }
+    }
+
+    // Verify canonicalized parent path does not resolve into a blocked OS or sensitive dir
+    // (defeats 8.3 short-name aliases on existing directories).
+    if let Ok(canon_parent) = fs::canonicalize(parent) {
+        let mut canon_segs: Vec<String> = Vec::new();
+        for comp in canon_parent.components() {
+            if let Component::Normal(seg) = comp {
+                let lower = seg.to_string_lossy().to_ascii_lowercase();
+                if BLOCKED_PLAN_SEGMENTS.contains(&lower.as_str()) {
+                    return Err(format!(
+                        "rejected 'save_plan_path': resolved parent '{}' enters sensitive directory '{}'",
+                        canon_parent.display(),
+                        lower
+                    ));
+                }
+                canon_segs.push(lower);
+            }
+        }
+        if let Some(first) = canon_segs
+            .first()
+            .filter(|first| BLOCKED_PLAN_ROOT_DIRS.contains(&first.as_str()))
+        {
+            return Err(format!(
+                "rejected 'save_plan_path': resolved parent '{}' enters system directory '{}'",
+                canon_parent.display(),
+                first
             ));
         }
     }
@@ -1153,6 +1214,22 @@ mod tests {
                 .to_string_lossy()
                 .to_string(),
             tmp.path()
+                .join(".azure")
+                .join("plan.json")
+                .to_string_lossy()
+                .to_string(),
+            tmp.path()
+                .join(".gcloud")
+                .join("plan.json")
+                .to_string_lossy()
+                .to_string(),
+            tmp.path()
+                .join(".docker")
+                .join("plan.json")
+                .to_string_lossy()
+                .to_string(),
+            tmp.path().join("plan*.json").to_string_lossy().to_string(),
+            tmp.path()
                 .join("plan.json:stream")
                 .to_string_lossy()
                 .to_string(),
@@ -1172,6 +1249,16 @@ mod tests {
         {
             assert!(
                 validate_save_plan_path(r"C:\Windows\System32\evil.json", Some(&data_dir)).is_err()
+            );
+            assert!(
+                validate_save_plan_path(r"C:\PROGRA~1\App\plan.json", Some(&data_dir)).is_err()
+            );
+            assert!(
+                validate_save_plan_path(r"\\server\ADMIN$\Temp\plan.json", Some(&data_dir))
+                    .is_err()
+            );
+            assert!(
+                validate_save_plan_path(r"\\server\C$\Temp\plan.json", Some(&data_dir)).is_err()
             );
             assert!(validate_save_plan_path(r"C:\plan.json", Some(&data_dir)).is_err());
             assert!(validate_save_plan_path(r"\\.\pipe\plan.json", Some(&data_dir)).is_err());

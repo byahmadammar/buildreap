@@ -2,6 +2,9 @@ use crate::blocklist::normalize_for_comparison;
 use crate::{portable_data_dir, EngineError, KeepEntry, KeepList};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn resolve_data_dir(data_dir: Option<&Path>) -> PathBuf {
     data_dir
@@ -23,12 +26,14 @@ pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), EngineE
         }
     }
 
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}",
         dest.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("buildreap"),
-        std::process::id()
+        std::process::id(),
+        seq
     );
     let tmp_path = dest
         .parent()
@@ -203,8 +208,26 @@ pub fn remove_keep_path(path: &Path, data_dir: Option<&Path>) -> Result<KeepList
     Ok(list)
 }
 
+fn norm_matches_pin_prefix(norm_target: &str, norm_entry: &str, sep: char) -> bool {
+    if norm_entry.is_empty() {
+        return false;
+    }
+    if norm_target == norm_entry {
+        return true;
+    }
+    if norm_entry.ends_with(sep) {
+        norm_target.starts_with(norm_entry)
+    } else {
+        norm_target.starts_with(norm_entry)
+            && norm_target.as_bytes().get(norm_entry.len()) == Some(&(sep as u8))
+    }
+}
+
 /// Returns `true` if `path` matches any pinned entry or resides strictly inside a pinned
 /// directory (boundary-safe, case-insensitive normalized prefix match on Windows).
+///
+/// Resolves canonical paths of pinned entries (following junctions/symlinks/8.3 aliases)
+/// when accessible on disk so pinning a junction alias also protects its real destination.
 pub fn is_path_pinned(path: &Path, keep_list: &KeepList) -> bool {
     let norm_target = normalize_for_comparison(path);
     if norm_target.is_empty() {
@@ -218,19 +241,16 @@ pub fn is_path_pinned(path: &Path, keep_list: &KeepList) -> bool {
 
     for entry in &keep_list.entries {
         let norm_entry = normalize_for_comparison(&entry.path);
-        if norm_entry.is_empty() {
-            continue;
-        }
-        if norm_target == norm_entry {
+        if norm_matches_pin_prefix(&norm_target, &norm_entry, sep) {
             return true;
         }
-        let prefix = if norm_entry.ends_with(sep) {
-            norm_entry
-        } else {
-            format!("{}{}", norm_entry, sep)
-        };
-        if norm_target.starts_with(&prefix) {
-            return true;
+        // Also resolve canonical destination of the pinned entry (e.g. if user pinned an
+        // NTFS junction or 8.3 short-name alias and later scans/cleans the real path).
+        if let Ok(canon_entry) = fs::canonicalize(&entry.path) {
+            let norm_canon = normalize_for_comparison(&canon_entry);
+            if norm_canon != norm_entry && norm_matches_pin_prefix(&norm_target, &norm_canon, sep) {
+                return true;
+            }
         }
     }
     false

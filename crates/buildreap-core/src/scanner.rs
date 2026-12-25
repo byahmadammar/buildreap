@@ -34,10 +34,19 @@ struct ScanCounters {
 
 impl ScanCounters {
     fn new(pinned_keep_paths: &[PathBuf]) -> Self {
-        let pinned_keep_norm = pinned_keep_paths
-            .iter()
-            .map(|p| normalize_path_for_match(p))
-            .collect();
+        let mut pinned_keep_norm = Vec::with_capacity(pinned_keep_paths.len() * 2);
+        for p in pinned_keep_paths {
+            let lex = normalize_path_for_match(p);
+            if !lex.is_empty() && !pinned_keep_norm.contains(&lex) {
+                pinned_keep_norm.push(lex.clone());
+            }
+            if let Ok(canon) = std::fs::canonicalize(p) {
+                let canon_norm = normalize_path_for_match(&canon);
+                if !canon_norm.is_empty() && !pinned_keep_norm.contains(&canon_norm) {
+                    pinned_keep_norm.push(canon_norm);
+                }
+            }
+        }
         Self {
             dirs_visited: AtomicU64::new(0),
             matches_found: AtomicU64::new(0),
@@ -59,12 +68,27 @@ impl ScanCounters {
 
     fn record_candidate(&self, item: CandidateItem) -> Option<u64> {
         let key = normalize_path_for_match(&item.path);
+        // Also compute canonical dedup key for non-reparse items so ancestor-junction
+        // or 8.3 short-name scan roots can never emit duplicate candidates.
+        let canon_key = if !item.is_reparse_root {
+            std::fs::canonicalize(&item.path)
+                .ok()
+                .map(|c| normalize_path_for_match(&c))
+                .filter(|c| c != &key)
+        } else {
+            None
+        };
+
         let mut seen = self
             .seen_candidates
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !seen.insert(key) {
+        if seen.contains(&key) || canon_key.as_ref().is_some_and(|ck| seen.contains(ck)) {
             return None;
+        }
+        seen.insert(key);
+        if let Some(ck) = canon_key {
+            seen.insert(ck);
         }
         drop(seen);
 
@@ -214,8 +238,15 @@ fn prune_overlapping_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
             (p, lex, canon)
         })
         .collect();
-    // Sort shortest normalized paths first so ancestors are always kept over descendants.
-    entries.sort_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| a.1.cmp(&b.1)));
+    // Sort shortest CANONICAL paths first (then lexical) so canonical ancestors are
+    // always kept even when a descendant is supplied via a shorter junction/symlink alias.
+    entries.sort_by(|a, b| {
+        a.2.len()
+            .cmp(&b.2.len())
+            .then_with(|| a.1.len().cmp(&b.1.len()))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.1.cmp(&b.1))
+    });
 
     let mut kept_lex: Vec<String> = Vec::new();
     let mut kept_canon: Vec<String> = Vec::new();

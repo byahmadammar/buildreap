@@ -3,12 +3,13 @@ use crate::png_writer;
 use crate::theme::{self, Palette};
 use crate::GuiLaunchOptions;
 use buildreap_core::{
-    default_scan_roots, format_bytes, query_drive_space, scan_with_progress, ArtifactCategory,
-    CandidateItem, DriveSpaceInfo, SafetyClass, ScanOptions, ScanProgress, ScanReport,
+    default_ai_and_global_cache_roots, default_scan_roots, format_bytes, query_drive_space,
+    scan_with_progress, ArtifactCategory, CandidateItem, DriveSpaceInfo, SafetyClass, ScanOptions,
+    ScanProgress, ScanReport,
 };
 use buildreap_engine::{
-    add_keep_path, build_dry_run_plan, execute_cleanup_plan, load_keep_list, remove_keep_path,
-    CleanupMode, CleanupPlan, CleanupReceipt, KeepList,
+    add_keep_path, build_dry_run_plan, execute_cleanup_plan, is_path_pinned, load_keep_list,
+    remove_keep_path, CleanupMode, CleanupPlan, CleanupReceipt, KeepList,
 };
 use egui::{
     Align, Color32, CornerRadius, FontId, Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense,
@@ -161,7 +162,9 @@ impl BuildReapApp {
         let initial_roots = if !opts.initial_roots.is_empty() {
             opts.initial_roots
         } else {
-            default_scan_roots()
+            let mut defaults = default_scan_roots();
+            defaults.extend(default_ai_and_global_cache_roots());
+            defaults
         };
         let keep_list = load_keep_list(None);
         let lang = if opts.initial_lang_arabic {
@@ -479,7 +482,14 @@ impl BuildReapApp {
     fn toggle_pin(&mut self, item: &CandidateItem) {
         let target = item.project_root.as_deref().unwrap_or(item.path.as_path());
         if item.safety == SafetyClass::PinnedKeep {
-            match remove_keep_path(target, None) {
+            let unpin_res = remove_keep_path(target, None).and_then(|updated| {
+                if item.path.as_path() != target {
+                    remove_keep_path(&item.path, None)
+                } else {
+                    Ok(updated)
+                }
+            });
+            match unpin_res {
                 Ok(updated) => {
                     self.keep_list = updated;
                     self.selected_ids.remove(&item.id);
@@ -502,12 +512,27 @@ impl BuildReapApp {
             match add_keep_path(target, Some("Pinned from BuildReap GUI".to_string()), None) {
                 Ok(updated) => {
                     self.keep_list = updated;
-                    self.selected_ids.remove(&item.id);
                     self.status_notice = Some(format!("Pinned: {}", target.display()));
                     if let Some(report) = &mut self.scan_report {
-                        if let Some(row) = report.items.iter_mut().find(|i| i.id == item.id) {
-                            row.safety = SafetyClass::PinnedKeep;
+                        for row in &mut report.items {
+                            let covered = is_path_pinned(&row.path, &self.keep_list)
+                                || row
+                                    .project_root
+                                    .as_deref()
+                                    .is_some_and(|p| is_path_pinned(p, &self.keep_list));
+                            if covered {
+                                row.safety = SafetyClass::PinnedKeep;
+                                row.safety_reason = "Protected by pinned keep list".to_string();
+                                self.selected_ids.remove(&row.id);
+                            }
                         }
+                        report.safe_stale_reclaimable_bytes = report
+                            .items
+                            .iter()
+                            .filter(|i| i.safety == SafetyClass::SafeStale)
+                            .fold(0u64, |acc, i| acc.saturating_add(i.reclaimable_bytes));
+                    } else {
+                        self.selected_ids.remove(&item.id);
                     }
                 }
                 Err(e) => self.status_error = Some(e.to_string()),
@@ -1156,6 +1181,20 @@ impl BuildReapApp {
         if let Some(receipt) = self.last_receipt.clone() {
             ui.add_space(5.0);
             self.render_receipt_banner(ui, &receipt);
+        }
+        if let Some(notice) = self.status_notice.clone() {
+            ui.add_space(5.0);
+            theme::tinted_frame(Palette::INDIGO_SOFT, Palette::INDIGO).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("•").strong().color(Palette::INDIGO));
+                    ui.label(RichText::new(notice).size(12.0).color(Palette::TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button(self.t(s.dismiss_btn)).clicked() {
+                            self.status_notice = None;
+                        }
+                    });
+                });
+            });
         }
         if let Some(err) = self.status_error.clone() {
             ui.add_space(5.0);
