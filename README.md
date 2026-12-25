@@ -1,5 +1,10 @@
 <div align="center">
 
+<p>
+  <img src="assets/banner.svg" alt="BuildReap - Safe Developer and AI Model Bloat Reclaimer for Windows" width="100%" />
+</p>
+
+
 # BuildReap
 
 **Reclaim GBs of stale Rust, Node, Python, .NET, and local AI model bloat in seconds — without touching dirty Git repos.**
