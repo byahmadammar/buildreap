@@ -1,4 +1,5 @@
 /target/
+/graphify-out/
 /sandbox_staging/
 /sandbox_results/
 /release_publish_v*/

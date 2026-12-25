@@ -1086,3 +1086,506 @@ fn empty_and_nonexistent_roots_graceful() {
     // Touch ArtifactCategory import cleanly
     let _ = ArtifactCategory::ProjectArtifact;
 }
+
+// ---------------------------------------------------------------------------
+// 11. Ancestor junction aliasing into pinned or blocked paths is rejected
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn ancestor_junction_into_pinned_or_blocked_paths_rejected() {
+    use buildreap_engine::{verify_ancestor_chain_no_escape, verify_plan_integrity, PlanEntry};
+
+    let tmp = tempdir().unwrap();
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    // Case A: Ancestor junction aliasing into a pinned keep_list.json workspace
+    let pinned_ws = tmp.path().join("pinned_ws");
+    let (_real_proj, real_target) = create_stale_rust_project(&pinned_ws, "secret_proj", 45);
+    let real_hashes_before = snapshot_dir_hashes(&real_target);
+    add_keep_path(
+        &pinned_ws,
+        Some("keep canonical ws".to_string()),
+        Some(&data),
+    )
+    .unwrap();
+
+    let alias_ws = tmp.path().join("alias_ws");
+    create_ntfs_junction(&alias_ws, &pinned_ws);
+
+    let aliased_proj = alias_ws.join("secret_proj");
+    let aliased_target = aliased_proj.join("target");
+    let report = scan(&controlled_scan_opts(&alias_ws, 14 * 86_400));
+    let aliased_item = report
+        .items
+        .iter()
+        .find(|i| i.path == aliased_target)
+        .expect("scanner finds aliased target");
+
+    // Even if a plan is built before knowing the canonical pin, verify_plan_integrity
+    // and execute_cleanup_plan MUST reject the aliased path via resolved canonical pin check!
+    let aliased_plan = build_dry_run_plan(
+        std::slice::from_ref(aliased_item),
+        CleanupMode::FastPurge,
+        false,
+    )
+    .expect("plan builds when lexical path not blocked");
+    let verify_err = verify_plan_integrity(&aliased_plan, true, Some(&data))
+        .expect_err("canonical pin must block aliased target in verify_plan_integrity");
+    assert!(
+        matches!(
+            verify_err,
+            EngineError::LockedOrUnsafe {
+                safety: SafetyClass::PinnedKeep,
+                ..
+            }
+        ),
+        "expected PinnedKeep rejection, got {:?}",
+        verify_err
+    );
+    let exec_err = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &aliased_plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    )
+    .expect_err("execute_cleanup_plan must refuse canonical pinned alias");
+    assert!(matches!(
+        exec_err,
+        EngineError::LockedOrUnsafe {
+            safety: SafetyClass::PinnedKeep,
+            ..
+        }
+    ));
+    assert_eq!(
+        snapshot_dir_hashes(&real_target),
+        real_hashes_before,
+        "pinned target must survive byte-for-byte intact"
+    );
+
+    // Case B: Ancestor junction aliasing into a blocked `.git` directory
+    let git_parent = tmp.path().join("repo").join(".git").join("hidden_ws");
+    let (_git_proj, _git_target) = create_stale_rust_project(&git_parent, "sneaky", 45);
+    let git_alias = tmp.path().join("innocent_alias");
+    create_ntfs_junction(&git_alias, &git_parent);
+
+    let sneaky_proj = git_alias.join("sneaky");
+    let sneaky_target = sneaky_proj.join("target");
+    assert!(
+        verify_ancestor_chain_no_escape(&sneaky_target, Some(&sneaky_proj)).is_err(),
+        "ancestor junction resolving inside .git must be blocked!"
+    );
+
+    // Also verify forged PlanEntry pointing through `innocent_alias` fails verify_plan_integrity
+    let (mtime, fid, is_rep) = buildreap_engine::capture_root_identity(&sneaky_target).unwrap();
+    let forged_entry = PlanEntry {
+        path: sneaky_target.clone(),
+        project_root: Some(sneaky_proj.clone()),
+        rule_id: "rust-cargo-target".to_string(),
+        anchor_proof: "anchor: Cargo.toml + marker: target/CACHEDIR.TAG".to_string(),
+        safety: SafetyClass::SafeStale,
+        expected_reclaimable_bytes: 1024,
+        expected_logical_bytes: 1024,
+        file_count: 1,
+        root_mtime_nanos: mtime,
+        root_file_id: fid,
+        is_reparse_point: is_rep,
+        rebuild_command: "cargo build".to_string(),
+    };
+    let forged_sha = compute_plan_sha256(std::slice::from_ref(&forged_entry), 1);
+    let forged_plan = CleanupPlan {
+        schema_version: 1,
+        created_at_utc: "2026-12-25T00:00:00Z".to_string(),
+        mode_hint: CleanupMode::FastPurge,
+        total_expected_reclaimable_bytes: 1024,
+        entries: vec![forged_entry],
+        plan_sha256: forged_sha,
+    };
+    let blocked_err = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &forged_plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    )
+    .expect_err("forged alias into .git must be blocked");
+    assert!(
+        matches!(
+            blocked_err,
+            EngineError::BlockedPath { .. } | EngineError::ReparseEscapeRejected { .. }
+        ),
+        "expected BlockedPath/ReparseEscapeRejected, got {:?}",
+        blocked_err
+    );
+    assert!(git_parent.join("sneaky").join("target").exists());
+}
+
+// ---------------------------------------------------------------------------
+// 12. Reparse-root target (target/ itself is an NTFS junction) is refused
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn reparse_root_target_refused_by_planner_and_executor() {
+    use buildreap_engine::PlanEntry;
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    let (canary, before_hashes) = create_canary_dir(tmp.path());
+    let proj = ws.join("junc_root_proj");
+    fs::create_dir_all(&proj).unwrap();
+    let cargo_toml = proj.join("Cargo.toml");
+    fs::write(&cargo_toml, "[package]\nname = \"jr\"\n").unwrap();
+    set_mtime_days_ago(&cargo_toml, 45);
+    let target_junc = proj.join("target");
+    create_ntfs_junction(&target_junc, &canary);
+    set_mtime_days_ago(&proj, 45);
+
+    let report = scan(&controlled_scan_opts(&ws, 14 * 86_400));
+    let item = report
+        .items
+        .iter()
+        .find(|i| i.path == target_junc)
+        .expect("reparse-root target should surface as ReviewFirst");
+    assert!(item.is_reparse_root);
+    assert_eq!(item.safety, SafetyClass::ReviewFirst);
+    assert_eq!(item.reclaimable_bytes, 0);
+
+    // Planner must reject even with allow_review_first = true
+    assert!(matches!(
+        build_dry_run_plan(std::slice::from_ref(item), CleanupMode::FastPurge, true),
+        Err(EngineError::ReparseEscapeRejected { .. })
+    ));
+
+    // Even a validly signed forged plan claiming `is_reparse_point: false` must be rejected at execution!
+    let forged_entry = PlanEntry {
+        path: target_junc.clone(),
+        project_root: Some(proj.clone()),
+        rule_id: "rust-cargo-target".to_string(),
+        anchor_proof: "anchor: Cargo.toml + marker: target/CACHEDIR.TAG".to_string(),
+        safety: SafetyClass::SafeStale,
+        expected_reclaimable_bytes: 0,
+        expected_logical_bytes: 0,
+        file_count: 0,
+        root_mtime_nanos: 0,
+        root_file_id: None,
+        is_reparse_point: false,
+        rebuild_command: "cargo build".to_string(),
+    };
+    let sha = compute_plan_sha256(std::slice::from_ref(&forged_entry), 1);
+    let forged_plan = CleanupPlan {
+        schema_version: 1,
+        created_at_utc: "2026-12-25T00:00:00Z".to_string(),
+        mode_hint: CleanupMode::FastPurge,
+        total_expected_reclaimable_bytes: 0,
+        entries: vec![forged_entry],
+        plan_sha256: sha,
+    };
+    let res = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &forged_plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    );
+    match res {
+        Err(EngineError::ReparseEscapeRejected { .. }) => {}
+        Ok(receipt) => {
+            assert_eq!(receipt.succeeded_count, 0);
+            assert!(receipt.results.iter().all(|r| r.skipped_or_rejected));
+        }
+        Err(other) => panic!("expected ReparseEscapeRejected, got {:?}", other),
+    }
+    assert_eq!(
+        snapshot_dir_hashes(&canary),
+        before_hashes,
+        "external canary must remain 100% untouched"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 13. Anchor swapped to junction/directory after plan creation is rejected
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn anchor_swapped_to_junction_or_directory_rejected_at_execution() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    let (proj, target) = create_stale_rust_project(&ws, "swap_anchor", 45);
+    let decoy = tmp.path().join("decoy_anchor_dir");
+    fs::create_dir_all(&decoy).unwrap();
+
+    let report = scan(&controlled_scan_opts(&ws, 14 * 86_400));
+    let item = report
+        .items
+        .iter()
+        .find(|i| i.path == target)
+        .expect("target detected");
+    let plan =
+        build_dry_run_plan(std::slice::from_ref(item), CleanupMode::FastPurge, false).unwrap();
+
+    // Swap Cargo.toml file to an NTFS junction -> must reject with ReparseEscapeRejected!
+    let anchor = proj.join("Cargo.toml");
+    fs::remove_file(&anchor).unwrap();
+    create_ntfs_junction(&anchor, &decoy);
+
+    let receipt = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    )
+    .unwrap();
+    assert_eq!(receipt.succeeded_count, 0);
+    assert_eq!(receipt.failed_count, 1);
+    assert!(
+        receipt.results[0].skipped_or_rejected
+            && receipt.results[0]
+                .message
+                .to_ascii_lowercase()
+                .contains("reparse"),
+        "expected reparse rejection on swapped anchor, got: {:?}",
+        receipt.results
+    );
+    assert!(target.join("CACHEDIR.TAG").exists());
+}
+
+// ---------------------------------------------------------------------------
+// 14. Spaced anchor filenames (.csproj) and rust-worktree-target clean cleanly
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn spaced_anchor_filename_and_worktree_target_end_to_end_cleanup() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    // Project 1: .NET project with space in anchor filename (`My App.csproj`)
+    let dotnet_proj = ws.join("My App");
+    let dotnet_bin = dotnet_proj.join("bin");
+    let dotnet_debug = dotnet_bin.join("Debug");
+    fs::create_dir_all(&dotnet_debug).unwrap();
+    let csproj = dotnet_proj.join("My App.csproj");
+    fs::write(&csproj, "<Project Sdk=\"Microsoft.NET.Sdk\" />").unwrap();
+    let dll = dotnet_debug.join("MyApp.dll");
+    fs::write(&dll, vec![0xCDu8; 32 * 1024]).unwrap();
+    for p in [&dll, &dotnet_debug, &dotnet_bin, &csproj, &dotnet_proj] {
+        set_mtime_days_ago(p, 45);
+    }
+
+    // Project 2: Rust worktree with .git dir + Cargo.toml + target/debug/deps (no CACHEDIR.TAG)
+    let wt_proj = ws.join("rust_wt");
+    let wt_git = wt_proj.join(".git");
+    let wt_target = wt_proj.join("target");
+    let wt_deps = wt_target.join("debug").join("deps");
+    fs::create_dir_all(&wt_git).unwrap();
+    fs::create_dir_all(&wt_deps).unwrap();
+    let wt_head = wt_git.join("HEAD");
+    fs::write(&wt_head, "ref: refs/heads/main\n").unwrap();
+    let wt_toml = wt_proj.join("Cargo.toml");
+    fs::write(&wt_toml, "[package]\nname = \"wt\"\n").unwrap();
+    let wt_rlib = wt_deps.join("libwt.rlib");
+    fs::write(&wt_rlib, vec![0xEFu8; 32 * 1024]).unwrap();
+    for p in [
+        &wt_rlib,
+        &wt_deps,
+        &wt_target.join("debug"),
+        &wt_target,
+        &wt_head,
+        &wt_git,
+        &wt_toml,
+        &wt_proj,
+    ] {
+        set_mtime_days_ago(p, 45);
+    }
+
+    let report = scan(&controlled_scan_opts(&ws, 14 * 86_400));
+    assert_eq!(report.items.len(), 2, "got items: {:?}", report.items);
+    assert!(report
+        .items
+        .iter()
+        .all(|i| i.safety == SafetyClass::SafeStale));
+
+    let plan = build_dry_run_plan(&report.items, CleanupMode::FastPurge, false).unwrap();
+    let receipt = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        receipt.succeeded_count, 2,
+        "both projects must clean cleanly: {:?}",
+        receipt.results
+    );
+    assert_eq!(receipt.failed_count, 0);
+    assert!(!dotnet_bin.exists());
+    assert!(!wt_target.exists());
+    assert!(csproj.exists(), "My App.csproj must remain untouched");
+    assert!(wt_toml.exists(), "Cargo.toml must remain untouched");
+    assert!(wt_git.exists(), ".git must remain untouched");
+}
+
+// ---------------------------------------------------------------------------
+// 15. Dry-run accuracy (hardlinks, exact totals, 0 disk mutations, receipt parity)
+// ---------------------------------------------------------------------------
+#[cfg(windows)]
+#[test]
+fn dry_run_accuracy_matches_physical_reclaim_and_leaves_disk_untouched() {
+    use buildreap_engine::{load_and_verify_plan_file, save_plan_to_file, verify_plan_integrity};
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    // 1. Stale Rust project with intra-candidate hardlink (512 KiB x 2 links -> 512 KiB physical)
+    let (_stale_rust_proj, stale_rust_target) = create_stale_rust_project(&ws, "stale_rust", 45);
+    let hl_size: u64 = 512 * 1024;
+    let hl_a = stale_rust_target.join("hl_a.bin");
+    let hl_b = stale_rust_target.join("hl_b.bin");
+    fs::write(&hl_a, vec![0x31u8; hl_size as usize]).unwrap();
+    fs::hard_link(&hl_a, &hl_b).unwrap();
+    for p in [&hl_a, &hl_b, &stale_rust_target] {
+        set_mtime_days_ago(p, 45);
+    }
+
+    // 2. Stale Node project with 1 MiB external hardlink + 64 KiB unique file
+    let ext_store = tmp.path().join("ext_pnpm_store");
+    fs::create_dir_all(&ext_store).unwrap();
+    let ext_blob = ext_store.join("shared_pkg.bin");
+    let ext_size: u64 = 1024 * 1024;
+    fs::write(&ext_blob, vec![0x44u8; ext_size as usize]).unwrap();
+    let web_proj = ws.join("stale_web");
+    let web_nm = web_proj.join("node_modules");
+    let web_pkg = web_nm.join("pkg_a");
+    fs::create_dir_all(&web_pkg).unwrap();
+    let pkg_json = web_proj.join("package.json");
+    let pnpm_lock = web_proj.join("pnpm-lock.yaml");
+    let modules_yaml = web_nm.join(".modules.yaml");
+    let unique_js = web_pkg.join("index.js");
+    fs::write(&pkg_json, r#"{"name":"stale_web"}"#).unwrap();
+    fs::write(&pnpm_lock, "lockfileVersion: '9.0'\n").unwrap();
+    fs::write(&modules_yaml, "packageManager: pnpm@9\n").unwrap();
+    fs::write(&unique_js, vec![0x55u8; 64 * 1024]).unwrap();
+    let linked_bin = web_pkg.join("shared_pkg.bin");
+    fs::hard_link(&ext_blob, &linked_bin).unwrap();
+    for p in [
+        &unique_js,
+        &linked_bin,
+        &modules_yaml,
+        &pnpm_lock,
+        &pkg_json,
+        &web_pkg,
+        &web_nm,
+        &web_proj,
+    ] {
+        set_mtime_days_ago(p, 45);
+    }
+
+    // 3. Recent project (ReviewFirst) & Pinned project (PinnedKeep)
+    let (_recent_proj, recent_target) = create_stale_rust_project(&ws, "recent_rust", 2);
+    let (pinned_proj, pinned_target) = create_stale_rust_project(&ws, "pinned_rust", 60);
+    let keep_list = add_keep_path(&pinned_proj, Some("keep".to_string()), Some(&data)).unwrap();
+
+    // Snapshot ENTIRE workspace + external store BEFORE dry-run
+    let ws_before = snapshot_dir_hashes(&ws);
+    let store_before = snapshot_dir_hashes(&ext_store);
+
+    let mut opts = controlled_scan_opts(&ws, 14 * 86_400);
+    opts.pinned_keep_paths = keep_list.entries.iter().map(|e| e.path.clone()).collect();
+    let report = scan(&opts);
+
+    let safe_only: Vec<_> = report
+        .items
+        .iter()
+        .filter(|i| i.safety == SafetyClass::SafeStale && !i.is_reparse_root)
+        .cloned()
+        .collect();
+    assert_eq!(safe_only.len(), 2, "expected exactly 2 SafeStale targets");
+
+    let plan = build_dry_run_plan(&safe_only, CleanupMode::FastPurge, false).unwrap();
+    let plan_file = data.join("dry_run_plan.json");
+    save_plan_to_file(&plan, &plan_file).unwrap();
+    let loaded = load_and_verify_plan_file(&plan_file).unwrap();
+    verify_plan_integrity(&loaded, true, Some(&data)).unwrap();
+
+    // Verify exact dry-run accounting invariants
+    let entry_sum: u64 = loaded
+        .entries
+        .iter()
+        .map(|e| e.expected_reclaimable_bytes)
+        .sum();
+    assert_eq!(loaded.total_expected_reclaimable_bytes, entry_sum);
+    assert_eq!(loaded.plan_sha256, plan.plan_sha256);
+
+    let rust_entry = loaded
+        .entries
+        .iter()
+        .find(|e| e.path == stale_rust_target)
+        .unwrap();
+    assert!(rust_entry.expected_logical_bytes >= 2 * hl_size);
+    assert!(rust_entry.expected_reclaimable_bytes >= hl_size);
+    assert!(rust_entry.expected_reclaimable_bytes < 2 * hl_size);
+
+    let web_entry = loaded.entries.iter().find(|e| e.path == web_nm).unwrap();
+    assert!(web_entry.expected_logical_bytes >= ext_size + 64 * 1024);
+    assert!(
+        web_entry.expected_reclaimable_bytes < ext_size,
+        "external hardlink must not inflate dry-run expected_reclaimable_bytes"
+    );
+    assert!(web_entry.expected_reclaimable_bytes >= 64 * 1024);
+
+    // Dry-run MUST mutate 0 bytes on disk!
+    assert_eq!(snapshot_dir_hashes(&ws), ws_before);
+    assert_eq!(snapshot_dir_hashes(&ext_store), store_before);
+
+    // Now execute the verified plan and verify exact receipt + untouched shielded targets
+    let receipt = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &loaded,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    )
+    .unwrap();
+    assert_eq!(receipt.succeeded_count, 2);
+    assert_eq!(receipt.failed_count, 0);
+    assert_eq!(receipt.plan_sha256, loaded.plan_sha256);
+    assert_eq!(
+        receipt.expected_reclaimable_bytes,
+        loaded.total_expected_reclaimable_bytes
+    );
+    assert!(receipt
+        .json_receipt_path
+        .as_ref()
+        .is_some_and(|p| p.is_file()));
+    assert!(receipt
+        .markdown_receipt_path
+        .as_ref()
+        .is_some_and(|p| p.is_file()));
+    assert!(!stale_rust_target.exists());
+    assert!(!web_nm.exists());
+    assert!(recent_target.exists(), "ReviewFirst target must survive");
+    assert!(pinned_target.exists(), "PinnedKeep target must survive");
+    assert_eq!(
+        snapshot_dir_hashes(&ext_store),
+        store_before,
+        "external pnpm store hardlink target must survive byte-for-byte intact"
+    );
+}
