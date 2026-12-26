@@ -744,11 +744,7 @@ mod win {
 
     /// Mark an already-verified open handle for atomic deletion on close via
     /// `SetFileInformationByHandle(FileDispositionInfo)` — ZERO path-based TOCTOU window!
-    fn dispose_open_handle(
-        handle: HANDLE,
-        attrs: u32,
-        path: &Path,
-    ) -> Result<(), EngineError> {
+    fn dispose_open_handle(handle: HANDLE, attrs: u32, path: &Path) -> Result<(), EngineError> {
         let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         let ok = unsafe {
             SetFileInformationByHandle(
@@ -793,10 +789,8 @@ mod win {
     /// that exact handle. Returns `Ok(true)` if a reparse stub was unlinked, `Ok(false)` if
     /// a regular file was deleted. Refuses to delete a non-reparse directory here.
     fn dispose_child_file_or_stub(path: &Path) -> Result<bool, EngineError> {
-        let guard = open_pinned_no_follow(
-            path,
-            DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-        )?;
+        let guard =
+            open_pinned_no_follow(path, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
         let info = get_file_info(guard.0, path)?;
         let is_reparse = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
         let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -943,7 +937,8 @@ mod win {
             }
         }
 
-        let target_vol_cmp = volume_root_for(&norm_target_path).map(|v| normalize_for_comparison(&v));
+        let target_vol_cmp =
+            volume_root_for(&norm_target_path).map(|v| normalize_for_comparison(&v));
 
         // Build ancestor list from volume root down to target's parent (inclusive)
         let mut ancestors: Vec<PathBuf> = Vec::new();

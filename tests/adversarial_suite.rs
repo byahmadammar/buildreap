@@ -2194,7 +2194,12 @@ fn fail_open_anchor_missing_toctou_identity_i128_overflow_and_dry_run_parity() {
 
     // Case D: Dry-run vs real-run parity: removing Cargo.toml BEFORE build_dry_run_plan must fail at plan time!
     let report = scan(&controlled_scan_opts(&ws, 14 * 86_400));
-    let item = report.items.iter().find(|i| i.path == target).unwrap().clone();
+    let item = report
+        .items
+        .iter()
+        .find(|i| i.path == target)
+        .unwrap()
+        .clone();
     fs::remove_file(proj.join("Cargo.toml")).unwrap();
     assert!(
         build_dry_run_plan(&[item], CleanupMode::FastPurge, false).is_err(),
@@ -2328,7 +2333,13 @@ fn long_path_dry_run_accuracy_extended_prefix_lock_unity_and_pin_symmetry() {
     let adb = unity_lib.join("ArtifactDB");
     fs::write(&pv, "m_EditorVersion: 6000.0.1f1\n").unwrap();
     fs::write(&adb, vec![0x33u8; 8192]).unwrap();
-    for p in [&pv, &adb, &unity_proj.join("ProjectSettings"), &unity_lib, &unity_proj] {
+    for p in [
+        &pv,
+        &adb,
+        &unity_proj.join("ProjectSettings"),
+        &unity_lib,
+        &unity_proj,
+    ] {
         set_mtime_days_ago(p, 45);
     }
     let report_u = scan(&controlled_scan_opts(&ws_ext, 14 * 86_400));
@@ -2552,7 +2563,10 @@ fn recycle_bin_rejects_unc_and_long_paths_without_mutating_nested_stubs() {
         set_mtime_days_ago(p, 45);
     }
 
-    let report = scan(&controlled_scan_opts(&tmp.path().join("rb_long"), 14 * 86_400));
+    let report = scan(&controlled_scan_opts(
+        &tmp.path().join("rb_long"),
+        14 * 86_400,
+    ));
     let item = report
         .items
         .iter()
