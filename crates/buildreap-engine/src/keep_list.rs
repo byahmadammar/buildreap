@@ -42,8 +42,34 @@ fn keep_list_path(data_dir: Option<&Path>) -> PathBuf {
     resolve_data_dir(data_dir).join("keep_list.json")
 }
 
-/// Write bytes atomically to `dest` via a sibling temporary file and replace.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Write bytes atomically to `dest` via a sibling temporary file created exclusively
+/// (`create_new(true)`), flushed via `sync_all()`, and guarded against orphan leaks on error.
 pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), EngineError> {
+    use std::io::Write;
+
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -52,27 +78,79 @@ pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), EngineE
         }
     }
 
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        dest.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("buildreap"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = dest
-        .parent()
-        .map(|p| p.join(&tmp_name))
-        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+    let base_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("buildreap");
+    let pid = std::process::id();
 
-    fs::write(&tmp_path, bytes).map_err(|e| {
+    let (tmp_path, mut tmp_file) = {
+        let mut created = None;
+        let mut last_err = None;
+        for _ in 0..16 {
+            let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(".{}.tmp.{}.{}", base_name, pid, seq);
+            let candidate = dest
+                .parent()
+                .map(|p| p.join(&tmp_name))
+                .unwrap_or_else(|| PathBuf::from(&tmp_name));
+
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(EngineError::IoError(format!(
+                        "failed to create temp file '{}': {}",
+                        candidate.display(),
+                        e
+                    )));
+                }
+            }
+        }
+        match created {
+            Some(pair) => pair,
+            None => {
+                return Err(EngineError::IoError(format!(
+                    "failed to allocate unique temp file for '{}': {}",
+                    dest.display(),
+                    last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "name collision".to_string())
+                )));
+            }
+        }
+    };
+
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+
+    tmp_file.write_all(bytes).map_err(|e| {
         EngineError::IoError(format!(
             "failed to write temp file '{}': {}",
             tmp_path.display(),
             e
         ))
     })?;
+    tmp_file.sync_all().map_err(|e| {
+        EngineError::IoError(format!(
+            "failed to flush temp file '{}': {}",
+            tmp_path.display(),
+            e
+        ))
+    })?;
+    drop(tmp_file);
 
     // On Windows, use MoveFileExW with MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
     // for truly atomic replacement without deleting `dest` first.
@@ -106,26 +184,27 @@ pub(crate) fn atomic_write_file(dest: &Path, bytes: &[u8]) -> Result<(), EngineE
         };
         if ok == 0 {
             let err = unsafe { GetLastError() };
-            let _ = fs::remove_file(&tmp_path);
             return Err(EngineError::IoError(format!(
                 "failed to replace '{}' atomically (MoveFileExW error {})",
                 dest.display(),
                 err
             )));
         }
+        guard.disarm();
         Ok(())
     }
 
     #[cfg(not(windows))]
     {
         fs::rename(&tmp_path, dest).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
             EngineError::IoError(format!(
                 "failed to replace '{}' atomically: {}",
                 dest.display(),
                 e
             ))
-        })
+        })?;
+        guard.disarm();
+        Ok(())
     }
 }
 
@@ -195,6 +274,42 @@ pub fn save_keep_list(list: &KeepList, data_dir: Option<&Path>) -> Result<PathBu
     Ok(path)
 }
 
+fn resolve_keep_entry_path(path: &Path) -> Result<PathBuf, EngineError> {
+    let s = path.to_string_lossy();
+    let looks_windows_abs = s.starts_with(r"\\")
+        || (s.len() >= 3
+            && s.as_bytes()[0].is_ascii_alphabetic()
+            && s.as_bytes()[1] == b':'
+            && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/'));
+    if path.is_absolute() || looks_windows_abs {
+        return Ok(path.to_path_buf());
+    }
+
+    let cwd = std::env::current_dir().map_err(|e| {
+        EngineError::ConfigError(format!(
+            "cannot resolve relative keep path '{}': failed to read current working directory ({})",
+            path.display(),
+            e
+        ))
+    })?;
+    let joined = cwd.join(path);
+    if let Ok(canon) = fs::canonicalize(&joined) {
+        return Ok(canon);
+    }
+
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
 /// Pin a path (and all its descendant paths) in `keep_list.json`.
 pub fn add_keep_path(
     path: &Path,
@@ -202,7 +317,15 @@ pub fn add_keep_path(
     data_dir: Option<&Path>,
 ) -> Result<KeepList, EngineError> {
     let mut list = load_keep_list(data_dir);
-    let target_norm = normalize_for_comparison(path);
+    if let Some(ref warn) = list.warning {
+        return Err(EngineError::ConfigError(format!(
+            "refusing to modify keep_list.json while existing file is unreadable or corrupt: {}",
+            warn
+        )));
+    }
+
+    let resolved = resolve_keep_entry_path(path)?;
+    let target_norm = normalize_for_comparison(&resolved);
     let now = chrono::Utc::now().to_rfc3339();
 
     if let Some(existing) = list
@@ -214,7 +337,7 @@ pub fn add_keep_path(
         existing.added_at_utc = now;
     } else {
         list.entries.push(KeepEntry {
-            path: path.to_path_buf(),
+            path: resolved,
             added_at_utc: now,
             note,
         });
@@ -229,9 +352,20 @@ pub fn add_keep_path(
 /// Unpin a path from `keep_list.json`.
 pub fn remove_keep_path(path: &Path, data_dir: Option<&Path>) -> Result<KeepList, EngineError> {
     let mut list = load_keep_list(data_dir);
-    let target_norm = normalize_for_comparison(path);
-    list.entries
-        .retain(|e| normalize_for_comparison(&e.path) != target_norm);
+    if let Some(ref warn) = list.warning {
+        return Err(EngineError::ConfigError(format!(
+            "refusing to modify keep_list.json while existing file is unreadable or corrupt: {}",
+            warn
+        )));
+    }
+
+    let resolved = resolve_keep_entry_path(path)?;
+    let target_norm = normalize_for_comparison(&resolved);
+    let raw_norm = normalize_for_comparison(path);
+    list.entries.retain(|e| {
+        let en = normalize_for_comparison(&e.path);
+        en != target_norm && en != raw_norm
+    });
     save_keep_list(&list, data_dir)?;
     Ok(list)
 }
@@ -306,4 +440,105 @@ pub fn is_path_pinned(path: &Path, keep_list: &KeepList) -> bool {
         }
     }
     false
+}
+
+/// Pre-normalized and pre-canonicalized keep-list index built once per batch
+/// verification so checking `N` plan entries against `K` pinned paths performs
+/// `O(K)` canonicalize syscalls instead of `O(N * K)`.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedKeepList {
+    /// Pre-normalized lexical and distinct canonical prefixes for all keep entries.
+    prefixes: Vec<String>,
+}
+
+impl ResolvedKeepList {
+    pub fn from_keep_list(keep_list: &KeepList) -> Self {
+        if keep_list.entries.is_empty() {
+            return Self::default();
+        }
+        let mut prefixes = Vec::with_capacity(keep_list.entries.len());
+        for entry in &keep_list.entries {
+            let norm_entry = normalize_for_comparison(&entry.path);
+            if !norm_entry.is_empty() {
+                prefixes.push(norm_entry.clone());
+            }
+            if let Ok(canon_entry) = canonicalize_extended(&entry.path) {
+                let norm_canon = normalize_for_comparison(&canon_entry);
+                if !norm_canon.is_empty() && norm_canon != norm_entry {
+                    prefixes.push(norm_canon);
+                }
+            }
+        }
+        Self { prefixes }
+    }
+
+    pub fn is_path_pinned(&self, path: &Path) -> bool {
+        if self.prefixes.is_empty() {
+            return false;
+        }
+        let norm_target = normalize_for_comparison(path);
+        if norm_target.is_empty() {
+            return false;
+        }
+        let sep = if cfg!(windows) || norm_target.contains('\\') {
+            '\\'
+        } else {
+            '/'
+        };
+
+        let norm_canon_target = canonicalize_extended(path)
+            .ok()
+            .map(|c| normalize_for_comparison(&c))
+            .filter(|c| !c.is_empty() && c != &norm_target);
+
+        for norm_prefix in &self.prefixes {
+            if norm_matches_pin_prefix(&norm_target, norm_prefix, sep) {
+                return true;
+            }
+            if norm_canon_target
+                .as_deref()
+                .is_some_and(|ct| norm_matches_pin_prefix(ct, norm_prefix, sep))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod atomic_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_file_leaves_zero_orphan_temps_and_cleans_up_on_replace_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("keep_list.json");
+        atomic_write_file(&dest, br#"{"version":1,"entries":[]}"#).expect("atomic write");
+        assert!(dest.is_file());
+        let stray_temps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            stray_temps.is_empty(),
+            "successful write must leave 0 temp files"
+        );
+
+        // Attempting to atomically replace an existing directory fails on rename,
+        // and the TempFileGuard must remove the staged temp file automatically.
+        let blocking_dir = dir.path().join("cannot_replace_dir");
+        fs::create_dir(&blocking_dir).expect("mkdir");
+        assert!(atomic_write_file(&blocking_dir, b"synthetic").is_err());
+        let stray_after_err: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            stray_after_err.is_empty(),
+            "failed atomic replace must clean up staged temp file"
+        );
+    }
 }

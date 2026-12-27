@@ -13,7 +13,6 @@ buildreap-engine.workspace = true
 eframe.workspace = true
 egui.workspace = true
 wgpu.workspace = true
-chrono.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -35,30 +35,74 @@ foreach ($doc in @('README.md', 'LICENSE', 'SECURITY.md')) {
 }
 Set-Content -Path (Join-Path $PortableDir 'data\.gitkeep') -Value '' -Encoding ASCII
 
-# Generate THIRD_PARTY_LICENSES.txt via cargo metadata.
+# Generate THIRD_PARTY_LICENSES.txt and CycloneDX 1.5 SBOM via locked offline cargo metadata.
 $CargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
 $env:PATH = "$CargoBin;$env:PATH"
-$MetaRaw = cargo metadata --format-version 1 --offline
-if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
+$MetaRaw = cargo metadata --format-version 1 --locked --offline
+if ($LASTEXITCODE -ne 0) { throw "cargo metadata --locked --offline failed" }
 $Meta = $MetaRaw | ConvertFrom-Json
+$BuiltAtUtc = (Get-Date).ToUniversalTime().ToString('o')
 $LicenseLines = @(
     "BuildReap v$Version - Third-Party Dependency License Summary",
-    "Generated: $((Get-Date).ToUniversalTime().ToString('o'))",
+    "Generated: $BuiltAtUtc",
     "================================================================",
     ""
 )
+$SbomComponents = @()
 foreach ($pkg in ($Meta.packages | Sort-Object name, version)) {
     $lic = if ($null -ne $pkg.license) { [string]$pkg.license } else { 'UNKNOWN (see crate repository)' }
     $repo = if ($null -ne $pkg.repository) { [string]$pkg.repository } else { '' }
     $LicenseLines += "- $($pkg.name) v$($pkg.version) | $lic | $repo"
+    $comp = [ordered]@{
+        type = 'library'
+        name = [string]$pkg.name
+        version = [string]$pkg.version
+        purl = "pkg:cargo/$($pkg.name)@$($pkg.version)"
+    }
+    if (-not [string]::IsNullOrWhiteSpace([string]$pkg.license)) {
+        $comp['licenses'] = @([ordered]@{ expression = [string]$pkg.license })
+    }
+    $SbomComponents += [PSCustomObject]$comp
 }
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $LicenseText = ($LicenseLines -join "`n") + "`n"
 [System.IO.File]::WriteAllText((Join-Path $PortableDir 'THIRD_PARTY_LICENSES.txt'), $LicenseText, $Utf8NoBom)
 
+$SbomObj = [PSCustomObject]@{
+    bomFormat = 'CycloneDX'
+    specVersion = '1.5'
+    version = 1
+    metadata = [PSCustomObject]@{
+        timestamp = $BuiltAtUtc
+        component = [PSCustomObject]@{
+            type = 'application'
+            name = 'buildreap'
+            version = $Version
+        }
+    }
+    components = $SbomComponents
+}
+$SbomJson = ($SbomObj | ConvertTo-Json -Depth 6) + "`n"
+$InnerSbomPath = Join-Path $PortableDir 'SBOM.cdx.json'
+$OuterSbomPath = Join-Path $ReleaseDir "BuildReap-v$Version-sbom.cdx.json"
+[System.IO.File]::WriteAllText($InnerSbomPath, $SbomJson, $Utf8NoBom)
+[System.IO.File]::WriteAllText($OuterSbomPath, $SbomJson, $Utf8NoBom)
+$SbomSha256 = (Get-FileHash -Path $InnerSbomPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+# Verify 0 dynamic MSVC CRT dependency in staged buildreap.exe.
+$StagedExe = Join-Path $PortableDir 'buildreap.exe'
+$ExeRawBytes = [System.IO.File]::ReadAllBytes($StagedExe)
+$ExeAsciiLower = [System.Text.Encoding]::ASCII.GetString($ExeRawBytes).ToLowerInvariant()
+foreach ($forbiddenDll in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')) {
+    if ($ExeAsciiLower.Contains($forbiddenDll)) {
+        throw "STATIC CRT GATE FAILED: Found dynamic dependency '$forbiddenDll' inside buildreap.exe!"
+    }
+}
+Write-Host "[crt-scan] PASSED (0 vcruntime140.dll / dynamic CRT dependencies in buildreap.exe)."
+
 # Compute SHA-256 of buildreap.exe and write BUILD_MANIFEST.json.
-$ExeSha256 = (Get-FileHash -Path (Join-Path $PortableDir 'buildreap.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
-$ExeBytes = (Get-Item (Join-Path $PortableDir 'buildreap.exe')).Length
+$ExeSha256 = (Get-FileHash -Path $StagedExe -Algorithm SHA256).Hash.ToLowerInvariant()
+$ExeBytes = (Get-Item $StagedExe).Length
 $BuildTimingPath = Join-Path $RepoRoot 'target\release_meta\build_timing.json'
 $BuildTiming = if (Test-Path $BuildTimingPath) { Get-Content $BuildTimingPath -Raw | ConvertFrom-Json } else { $null }
 $DoneJsonPath = Join-Path $RepoRoot 'sandbox_results\DONE.json'
@@ -78,26 +122,62 @@ $Manifest = [PSCustomObject]@{
     version = $Version
     target = 'x86_64-pc-windows-msvc'
     static_crt = $true
-    built_at_utc = (Get-Date).ToUniversalTime().ToString('o')
+    built_at_utc = $BuiltAtUtc
     tested_head = $TestedHead
     executable = 'buildreap.exe'
     executable_bytes = $ExeBytes
     executable_sha256 = $ExeSha256
+    sbom = 'SBOM.cdx.json'
+    sbom_sha256 = $SbomSha256
     release_build_seconds = if ($null -ne $BuildTiming) { $BuildTiming.release_build_seconds } else { $null }
     telemetry = $false
     network_access = $false
 }
-[System.IO.File]::WriteAllText((Join-Path $PortableDir 'BUILD_MANIFEST.json'), ($Manifest | ConvertTo-Json -Depth 4), $Utf8NoBom)
+[System.IO.File]::WriteAllText((Join-Path $PortableDir 'BUILD_MANIFEST.json'), (($Manifest | ConvertTo-Json -Depth 4) + "`n"), $Utf8NoBom)
 
-# Zip portable package and emit .sha256 sidecar.
+# Zip portable package, emit LF-normalized .sha256 sidecar, outer BUILD_MANIFEST.json, and SHA256SUMS.txt.
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Compress-Archive -Path $PortableDir -DestinationPath $ZipPath -CompressionLevel Optimal
 $ZipSha256 = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$ZipBytes = (Get-Item $ZipPath).Length
 $ZipFileName = Split-Path -Leaf $ZipPath
-"$ZipSha256  $ZipFileName" | Set-Content -Path $ShaPath -Encoding ASCII
+[System.IO.File]::WriteAllText($ShaPath, "$ZipSha256  $ZipFileName`n", [System.Text.Encoding]::ASCII)
+
+$RootManifestPath = Join-Path $ReleaseDir 'BUILD_MANIFEST.json'
+$OuterManifest = [PSCustomObject]@{
+    product = 'BuildReap'
+    version = $Version
+    target = 'x86_64-pc-windows-msvc'
+    static_crt = $true
+    built_at_utc = $BuiltAtUtc
+    tested_head = $TestedHead
+    executable = 'buildreap.exe'
+    executable_bytes = $ExeBytes
+    executable_sha256 = $ExeSha256
+    zip_archive = $ZipFileName
+    zip_bytes = $ZipBytes
+    zip_sha256 = $ZipSha256
+    sbom = (Split-Path -Leaf $OuterSbomPath)
+    sbom_sha256 = $SbomSha256
+    release_build_seconds = if ($null -ne $BuildTiming) { $BuildTiming.release_build_seconds } else { $null }
+    telemetry = $false
+    network_access = $false
+}
+[System.IO.File]::WriteAllText($RootManifestPath, (($OuterManifest | ConvertTo-Json -Depth 4) + "`n"), $Utf8NoBom)
+
+$ManifestSha256 = (Get-FileHash -Path $RootManifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$ShaSumsPath = Join-Path $ReleaseDir 'SHA256SUMS.txt'
+$ShaSumsLines = @(
+    "$ZipSha256  $ZipFileName",
+    "$SbomSha256  $(Split-Path -Leaf $OuterSbomPath)",
+    "$ManifestSha256  BUILD_MANIFEST.json"
+)
+[System.IO.File]::WriteAllText($ShaSumsPath, (($ShaSumsLines -join "`n") + "`n"), [System.Text.Encoding]::ASCII)
+
 Write-Host "[package] ZIP: $ZipPath"
 Write-Host "[package] ZIP SHA-256: $ZipSha256"
 Write-Host "[package] EXE SHA-256: $ExeSha256"
+Write-Host "[package] SBOM SHA-256: $SbomSha256"
 
 # Stamp version & SHA-256 into Scoop and Winget manifests (UTF-8 without BOM).
 $ScoopPath = Join-Path $RepoRoot 'packaging\buildreap.json'
@@ -183,6 +263,8 @@ Get-ChildItem -Path $RepoRoot -Recurse -File -Force | ForEach-Object {
 Get-ChildItem -Path $PortableDir -Recurse -File -Force | ForEach-Object {
     $FilesToScan += $_.FullName
 }
+$FilesToScan += $RootManifestPath
+$FilesToScan += $OuterSbomPath
 $FilesToScan = $FilesToScan | Sort-Object -Unique
 
 Write-Host "[pii-scan] Scanning $($FilesToScan.Count) files for ASCII + UTF-16LE host identifiers..."
@@ -213,18 +295,22 @@ if (-not (Test-Path $MpCmdRun)) {
 }
 
 $DefenderOut = @("=== BuildReap v$Version Microsoft Defender Scan ===", "Timestamp: $((Get-Date).ToUniversalTime().ToString('o'))", "")
-foreach ($scanTarget in @((Join-Path $PortableDir 'buildreap.exe'), $ZipPath)) {
-    Write-Host "[defender] Scanning $scanTarget ..."
-    $DefenderOut += "--- Scanning: $scanTarget ---"
+foreach ($scanTarget in @($StagedExe, $ZipPath)) {
+    $targetLeaf = Split-Path -Leaf $scanTarget
+    Write-Host "[defender] Scanning $targetLeaf ..."
+    $DefenderOut += "--- Scanning: $targetLeaf ---"
     $res = & $MpCmdRun -Scan -ScanType 3 -File $scanTarget 2>&1
     $code = $LASTEXITCODE
-    $DefenderOut += $res
+    foreach ($line in $res) {
+        $cleanLine = ([string]$line).Replace($RepoRoot, '[REPO_ROOT]').Replace($env:USERPROFILE, '[USERPROFILE]')
+        $DefenderOut += $cleanLine
+    }
     $DefenderOut += "ExitCode: $code"
     $DefenderOut += ""
     if ($code -ne 0) {
-        $DefenderOut | Set-Content -Path $DefenderLog -Encoding UTF8
-        throw "Microsoft Defender scan FAILED for $scanTarget (exit $code). See $DefenderLog"
+        [System.IO.File]::WriteAllText($DefenderLog, (($DefenderOut -join "`n") + "`n"), $Utf8NoBom)
+        throw "Microsoft Defender scan FAILED for $targetLeaf (exit $code). See $DefenderLog"
     }
 }
-$DefenderOut | Set-Content -Path $DefenderLog -Encoding UTF8
-Write-Host "[defender] PASSED. Log written to $DefenderLog"
+[System.IO.File]::WriteAllText($DefenderLog, (($DefenderOut -join "`n") + "`n"), $Utf8NoBom)
+Write-Host "[defender] PASSED. Log written to release_publish_v$VerTag\defender_scan_v$VerTag.log"

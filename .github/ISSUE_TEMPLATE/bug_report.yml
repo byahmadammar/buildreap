@@ -66,7 +66,7 @@ body:
     id: diagnostics
     attributes:
       label: Diagnostics & Logs (Optional)
-      description: Paste redacted output from `buildreap doctor --json`, CLI stderr, or MCP JSON-RPC error payloads.
+      description: Paste redacted output from `buildreap doctor --json --redact-paths`, CLI stderr, or MCP JSON-RPC error payloads.
       render: text
     validations:
       required: false

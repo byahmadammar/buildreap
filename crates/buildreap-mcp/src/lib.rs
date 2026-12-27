@@ -3,7 +3,7 @@ use buildreap_core::{
     parse_age_duration, scan, CandidateItem, SafetyClass, ScanOptions,
 };
 use buildreap_engine::{
-    build_dry_run_plan, compute_plan_sha256, execute_cleanup_plan, is_path_pinned,
+    build_dry_run_plan, compute_plan_sha256_for_mode, execute_cleanup_plan, is_path_pinned,
     load_and_verify_plan_file, load_keep_list, validate_path_not_blocked, verify_plan_integrity,
     CleanupMode, CleanupPlan,
 };
@@ -996,10 +996,18 @@ fn write_plan_exclusively(plan: &CleanupPlan, out_path: &Path) -> Result<(), Str
         .create_new(true)
         .open(out_path)
         .map_err(|e| format!("failed to create plan file '{}': {}", out_path.display(), e))?;
-    file.write_all(serialized.as_bytes())
-        .map_err(|e| format!("failed to write plan file '{}': {}", out_path.display(), e))?;
-    file.sync_all()
-        .map_err(|e| format!("failed to flush plan file '{}': {}", out_path.display(), e))?;
+    if let Err(e) = file
+        .write_all(serialized.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(out_path);
+        return Err(format!(
+            "failed to write plan file '{}': {}",
+            out_path.display(),
+            e
+        ));
+    }
     Ok(())
 }
 
@@ -1153,9 +1161,10 @@ fn tool_reclaim_approved_plan(args: &Map<String, Value>, data_dir: Option<&Path>
     };
 
     let plan_sha = plan.plan_sha256.trim().to_ascii_lowercase();
-    let recomputed_sha = compute_plan_sha256(&plan.entries, plan.schema_version)
-        .trim()
-        .to_ascii_lowercase();
+    let recomputed_sha =
+        compute_plan_sha256_for_mode(&plan.entries, plan.schema_version, plan.mode_hint)
+            .trim()
+            .to_ascii_lowercase();
 
     if caller_sha != plan_sha || caller_sha != recomputed_sha {
         return tool_text_result(

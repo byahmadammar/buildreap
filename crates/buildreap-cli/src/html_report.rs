@@ -60,107 +60,12 @@ fn detect_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn strip_path_prefix_ci<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
-    let clean_prefix = prefix.trim_end_matches(['\\', '/']);
-    if clean_prefix.is_empty() || path.len() < clean_prefix.len() {
-        return None;
-    }
-    let head = path.get(..clean_prefix.len())?;
-    let matches = head.bytes().zip(clean_prefix.bytes()).all(|(a, b)| {
-        let na = if a == b'/' {
-            b'\\'
-        } else {
-            a.to_ascii_lowercase()
-        };
-        let nb = if b == b'/' {
-            b'\\'
-        } else {
-            b.to_ascii_lowercase()
-        };
-        na == nb
-    });
-    if !matches {
-        return None;
-    }
-    let rest = path.get(clean_prefix.len()..)?;
-    if rest.is_empty() || rest.starts_with('\\') || rest.starts_with('/') {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
 fn redact_path_str(raw: &str, home_dir: Option<&Path>) -> String {
-    let candidate = raw.strip_prefix(r"\\?\").unwrap_or(raw);
-
-    if let Some(home) = home_dir {
-        let home_str = home.to_string_lossy();
-        let home_clean = home_str.strip_prefix(r"\\?\").unwrap_or(&home_str);
-        if let Some(rest) = strip_path_prefix_ci(candidate, home_clean) {
-            return format!("~{}", rest);
-        }
-    }
-
-    let bytes = candidate.as_bytes();
-    if bytes.len() > 9
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-    {
-        if let Some(after_users) = strip_path_prefix_ci(&candidate[3..], "Users") {
-            if let Some(after_sep) = after_users.strip_prefix(['\\', '/']) {
-                if let Some(sep_idx) = after_sep.find(['\\', '/']) {
-                    return format!("~{}", &after_sep[sep_idx..]);
-                } else if !after_sep.is_empty() {
-                    return "~".to_string();
-                }
-            }
-        }
-    }
-
-    for root_prefix in ["/Users/", "/home/"] {
-        if let Some(after_root) = candidate.strip_prefix(root_prefix) {
-            if let Some(sep_idx) = after_root.find('/') {
-                return format!("~{}", &after_root[sep_idx..]);
-            } else if !after_root.is_empty() {
-                return "~".to_string();
-            }
-        }
-    }
-
-    raw.to_string()
+    buildreap_core::redact::redact_path_str(raw, home_dir)
 }
 
 fn redact_text_for_sharing(text: &str, home_dir: Option<&Path>) -> String {
-    let prefix_redacted = redact_path_str(text, home_dir);
-    let Some(home) = home_dir else {
-        return prefix_redacted;
-    };
-    let home_raw = home.to_string_lossy();
-    let home_clean = home_raw
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&home_raw)
-        .trim_end_matches(['\\', '/']);
-    if home_clean.is_empty() {
-        return prefix_redacted;
-    }
-
-    let mut out = String::with_capacity(prefix_redacted.len());
-    let mut cursor = 0usize;
-    while cursor < prefix_redacted.len() {
-        let rest = &prefix_redacted[cursor..];
-        if let Some(after) = strip_path_prefix_ci(rest, home_clean) {
-            let matched_len = rest.len() - after.len();
-            out.push('~');
-            cursor += matched_len;
-        } else if let Some(ch) = rest.chars().next() {
-            out.push(ch);
-            cursor += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
+    buildreap_core::redact::redact_text_for_sharing(text, home_dir)
 }
 
 fn display_path(path: &Path, redact_paths: bool, home_dir: Option<&Path>) -> String {

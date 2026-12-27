@@ -1,7 +1,8 @@
 use buildreap_core::{scan, ArtifactCategory, SafetyClass, ScanOptions};
 use buildreap_engine::{
-    add_keep_path, build_dry_run_plan, compute_plan_sha256, execute_cleanup_plan, load_keep_list,
-    validate_path_not_blocked, CleanupMode, CleanupPlan, EngineError,
+    add_keep_path, build_dry_run_plan, compute_plan_sha256, compute_plan_sha256_for_mode,
+    execute_cleanup_plan, load_keep_list, validate_path_not_blocked, CleanupMode, CleanupPlan,
+    EngineError,
 };
 use buildreap_mcp::handle_mcp_jsonrpc_message;
 use serde_json::{json, Value};
@@ -937,7 +938,11 @@ fn mcp_jsonrpc_roundtrip_and_adversarial_rejection() {
     fake_entry.project_root = Some(venv_proj.clone());
     fake_entry.safety = SafetyClass::ReviewFirst;
     review_plan.entries.push(fake_entry);
-    let review_sha = compute_plan_sha256(&review_plan.entries, review_plan.schema_version);
+    let review_sha = compute_plan_sha256_for_mode(
+        &review_plan.entries,
+        review_plan.schema_version,
+        review_plan.mode_hint,
+    );
     review_plan.plan_sha256 = review_sha.clone();
     let review_reject: Value = serde_json::from_str(
         &handle_mcp_jsonrpc_message(
@@ -966,7 +971,11 @@ fn mcp_jsonrpc_roundtrip_and_adversarial_rejection() {
     // Reject blocked path (even when validly re-signed!)
     let mut blocked_plan: CleanupPlan = serde_json::from_value(plan_val.clone()).unwrap();
     blocked_plan.entries[0].path = PathBuf::from(r"C:\Windows");
-    let blocked_sha = compute_plan_sha256(&blocked_plan.entries, blocked_plan.schema_version);
+    let blocked_sha = compute_plan_sha256_for_mode(
+        &blocked_plan.entries,
+        blocked_plan.schema_version,
+        blocked_plan.mode_hint,
+    );
     blocked_plan.plan_sha256 = blocked_sha.clone();
     let blocked_reject: Value = serde_json::from_str(
         &handle_mcp_jsonrpc_message(
@@ -1193,7 +1202,11 @@ fn ancestor_junction_into_pinned_or_blocked_paths_rejected() {
         is_reparse_point: is_rep,
         rebuild_command: "cargo build".to_string(),
     };
-    let forged_sha = compute_plan_sha256(std::slice::from_ref(&forged_entry), 1);
+    let forged_sha = compute_plan_sha256_for_mode(
+        std::slice::from_ref(&forged_entry),
+        1,
+        CleanupMode::FastPurge,
+    );
     let forged_plan = CleanupPlan {
         schema_version: 1,
         created_at_utc: "2026-12-25T00:00:00Z".to_string(),
@@ -1276,7 +1289,11 @@ fn reparse_root_target_refused_by_planner_and_executor() {
         is_reparse_point: false,
         rebuild_command: "cargo build".to_string(),
     };
-    let sha = compute_plan_sha256(std::slice::from_ref(&forged_entry), 1);
+    let sha = compute_plan_sha256_for_mode(
+        std::slice::from_ref(&forged_entry),
+        1,
+        CleanupMode::FastPurge,
+    );
     let forged_plan = CleanupPlan {
         schema_version: 1,
         created_at_utc: "2026-12-25T00:00:00Z".to_string(),
@@ -2042,7 +2059,8 @@ fn git_repo_with_gguf_and_forged_git_root_plan_never_wipes_repository() {
         is_reparse_point: is_rep,
         rebuild_command: "none".to_string(),
     };
-    let sha = compute_plan_sha256(std::slice::from_ref(&forged), 1);
+    let sha =
+        compute_plan_sha256_for_mode(std::slice::from_ref(&forged), 1, CleanupMode::FastPurge);
     let forged_plan = CleanupPlan {
         schema_version: 1,
         created_at_utc: "2026-12-25T00:00:00Z".to_string(),
@@ -2127,7 +2145,11 @@ fn fail_open_anchor_missing_toctou_identity_i128_overflow_and_dry_run_parity() {
         is_reparse_point: false,
         rebuild_command: "cargo build".to_string(),
     };
-    let overflow_sha = compute_plan_sha256(std::slice::from_ref(&overflow_entry), 1);
+    let overflow_sha = compute_plan_sha256_for_mode(
+        std::slice::from_ref(&overflow_entry),
+        1,
+        CleanupMode::FastPurge,
+    );
     let overflow_plan = CleanupPlan {
         schema_version: 1,
         created_at_utc: "2026-12-25T00:00:00Z".to_string(),
@@ -2164,7 +2186,11 @@ fn fail_open_anchor_missing_toctou_identity_i128_overflow_and_dry_run_parity() {
         is_reparse_point: false,
         rebuild_command: "cargo build".to_string(),
     };
-    let null_sha = compute_plan_sha256(std::slice::from_ref(&null_id_entry), 1);
+    let null_sha = compute_plan_sha256_for_mode(
+        std::slice::from_ref(&null_id_entry),
+        1,
+        CleanupMode::FastPurge,
+    );
     let null_plan = CleanupPlan {
         schema_version: 1,
         created_at_utc: "2026-12-25T00:00:00Z".to_string(),
