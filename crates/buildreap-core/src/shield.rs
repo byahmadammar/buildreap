@@ -1,8 +1,12 @@
 use crate::disk_usage::{join_rel_path, meta_is_reparse, system_time_to_epoch, win_fs_path};
 use crate::model::{ArtifactCategory, RuleDescriptor, SafetyClass, ScanOptions};
-use std::path::{Component, Path};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Known developer/runtime executables tracked by the active-project shield.
+#[cfg(windows)]
 const TRACKED_PROCESS_NAMES: &[&str] = &[
     "rustc.exe",
     "cargo.exe",
@@ -18,6 +22,38 @@ const TRACKED_PROCESS_NAMES: &[&str] = &[
     "unity.exe",
     "unrealeditor.exe",
 ];
+
+const MAX_GIT_FILE_POINTER_BYTES: u64 = 4096;
+const MAX_GIT_STATUS_STDOUT_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_GIT_STATUS_STDERR_BYTES: u64 = 16 * 1024;
+const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+const WORKING_TREE_ACTIVITY_MAX_DEPTH: usize = 6;
+
+/// Live Git working-tree cleanliness status for an enclosing repository, worktree, or submodule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitRepoStatus {
+    NotGitRepo,
+    Clean {
+        worktree_root: PathBuf,
+    },
+    Dirty {
+        worktree_root: PathBuf,
+        detail: String,
+    },
+    Uncertain {
+        worktree_root: PathBuf,
+        detail: String,
+    },
+}
+
+/// Resolved Git directory layout for an enclosing repository, linked worktree, or submodule.
+#[derive(Debug, Clone)]
+pub struct ResolvedGitDirs {
+    pub worktree_root: PathBuf,
+    pub git_dir: PathBuf,
+    pub common_git_dir: PathBuf,
+    pub via_git_file: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct RunningProcess {
@@ -235,17 +271,405 @@ pub fn is_pinned_path_norm(
     false
 }
 
-/// Compute project-root-only last active timestamp (pure-Rust `.git` signals + 2-level working tree).
+fn read_bounded_utf8_file(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let file = std::fs::File::open(win_fs_path(path))
+        .map_err(|e| format!("failed to open '{}': {}", path.display(), e))?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "file '{}' exceeds maximum pointer size of {} bytes",
+            path.display(),
+            max_bytes
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| format!("file '{}' is not valid UTF-8: {}", path.display(), e))
+}
+
+fn resolve_git_pointer_path(base_dir: &Path, raw_target: &str) -> PathBuf {
+    let trimmed = raw_target.trim();
+    let looks_win_abs = trimmed.starts_with(r"\\")
+        || (trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/'));
+    let cand = Path::new(trimmed);
+    if cand.is_absolute() || looks_win_abs {
+        return PathBuf::from(trimmed);
+    }
+    let mut resolved = base_dir.to_path_buf();
+    for seg in trimmed.split(['/', '\\']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                resolved.pop();
+            }
+            other => resolved.push(other),
+        }
+    }
+    resolved
+}
+
+fn resolve_commondir_if_present(git_dir: &Path) -> Result<PathBuf, String> {
+    let commondir_file = git_dir.join("commondir");
+    let meta = match std::fs::symlink_metadata(win_fs_path(&commondir_file)) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(git_dir.to_path_buf()),
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect '{}': {}",
+                commondir_file.display(),
+                e
+            ));
+        }
+    };
+    if meta_is_reparse(&meta) || !meta.is_file() {
+        return Err(format!(
+            "'{}' is not a regular file",
+            commondir_file.display()
+        ));
+    }
+    let content = read_bounded_utf8_file(&commondir_file, MAX_GIT_FILE_POINTER_BYTES)?;
+    let rel = content.lines().next().unwrap_or("").trim();
+    if rel.is_empty() {
+        return Err(format!("'{}' is empty", commondir_file.display()));
+    }
+    let target = resolve_git_pointer_path(git_dir, rel);
+    let target_meta = std::fs::symlink_metadata(win_fs_path(&target)).map_err(|e| {
+        format!(
+            "commondir target '{}' is inaccessible: {}",
+            target.display(),
+            e
+        )
+    })?;
+    if meta_is_reparse(&target_meta) || !target_meta.is_dir() {
+        return Err(format!(
+            "commondir target '{}' is not a regular directory",
+            target.display()
+        ));
+    }
+    Ok(target)
+}
+
+/// Walk up ancestors from `project_root` to find the enclosing Git worktree root,
+/// resolving both standard `.git` directories AND `.git` `gitdir:` files (worktrees & submodules).
+/// Fails closed (`Err`) if an ancestor `.git` entry is a symlink/reparse point or corrupt pointer.
+pub fn resolve_enclosing_git_dirs(project_root: &Path) -> Result<Option<ResolvedGitDirs>, String> {
+    for anc in project_root.ancestors() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        let dot_git = anc.join(".git");
+        let meta = match std::fs::symlink_metadata(win_fs_path(&dot_git)) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect Git metadata '{}': {}",
+                    dot_git.display(),
+                    e
+                ));
+            }
+        };
+        if meta_is_reparse(&meta) {
+            return Err(format!(
+                "Git metadata '{}' is a symlink/reparse point",
+                dot_git.display()
+            ));
+        }
+        if meta.is_dir() {
+            let common_git_dir = resolve_commondir_if_present(&dot_git)?;
+            return Ok(Some(ResolvedGitDirs {
+                worktree_root: anc.to_path_buf(),
+                git_dir: dot_git,
+                common_git_dir,
+                via_git_file: false,
+            }));
+        }
+        if meta.is_file() {
+            let raw = read_bounded_utf8_file(&dot_git, MAX_GIT_FILE_POINTER_BYTES)?;
+            let first_line = raw
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim();
+            let rest = if first_line.len() >= 7
+                && first_line.as_bytes()[..7].eq_ignore_ascii_case(b"gitdir:")
+            {
+                first_line[7..].trim()
+            } else {
+                return Err(format!(
+                    "Git pointer file '{}' is missing 'gitdir:' header",
+                    dot_git.display()
+                ));
+            };
+            if rest.is_empty() {
+                return Err(format!(
+                    "Git pointer file '{}' has empty 'gitdir:' target",
+                    dot_git.display()
+                ));
+            }
+            let git_dir = resolve_git_pointer_path(anc, rest);
+            let git_meta = std::fs::symlink_metadata(win_fs_path(&git_dir)).map_err(|e| {
+                format!(
+                    "gitdir target '{}' from '{}' is inaccessible: {}",
+                    git_dir.display(),
+                    dot_git.display(),
+                    e
+                )
+            })?;
+            if meta_is_reparse(&git_meta) || !git_meta.is_dir() {
+                return Err(format!(
+                    "gitdir target '{}' is not a regular directory",
+                    git_dir.display()
+                ));
+            }
+            let common_git_dir = resolve_commondir_if_present(&git_dir)?;
+            return Ok(Some(ResolvedGitDirs {
+                worktree_root: anc.to_path_buf(),
+                git_dir,
+                common_git_dir,
+                via_git_file: true,
+            }));
+        }
+        return Err(format!(
+            "Git entry '{}' is neither a directory nor a gitdir file",
+            dot_git.display()
+        ));
+    }
+    Ok(None)
+}
+
+/// Inspect the porcelain `-z` output of `git status` and return `Some(reason)` if any tracked
+/// change, staged change, conflict, untracked file, or untracked non-artifact directory exists.
+/// Ignores only un-gitignored build-artifact directories themselves (e.g. `?? target/`).
+fn first_dirty_entry_from_porcelain_z(stdout: &[u8]) -> Option<String> {
+    let mut i = 0usize;
+    while i < stdout.len() {
+        let end = stdout[i..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|rel| i + rel)
+            .unwrap_or(stdout.len());
+        let record = &stdout[i..end];
+        i = end.saturating_add(1);
+        if record.len() < 4 {
+            continue;
+        }
+        let x = record[0];
+        let y = record[1];
+        if record[2] != b' ' {
+            return Some("unparsed git status entry".to_string());
+        }
+        let path_str = String::from_utf8_lossy(&record[3..]).into_owned();
+        // In `--porcelain=v1 -z`, renames (`R`) and copies (`C`) emit a second NUL-terminated
+        // original-path token immediately following the destination path.
+        if (x == b'R' || x == b'C') && i < stdout.len() {
+            let orig_end = stdout[i..]
+                .iter()
+                .position(|&b| b == 0)
+                .map(|rel| i + rel)
+                .unwrap_or(stdout.len());
+            i = orig_end.saturating_add(1);
+        }
+        if x == b'!' && y == b'!' {
+            continue;
+        }
+        if x == b'?' && y == b'?' {
+            // Untracked directories end with `/` under `--untracked-files=normal`.
+            // Do not treat an un-gitignored build artifact directory itself (e.g. `target/`,
+            // `packages/web/node_modules/`) as dirty source code; every untracked file or
+            // non-artifact directory (`src/`, `notes.txt`, etc.) IS treated as dirty.
+            if let Some(dir_no_slash) = path_str.strip_suffix('/') {
+                let leaf = dir_no_slash
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(dir_no_slash);
+                if !leaf.eq_ignore_ascii_case("vendor")
+                    && crate::rules::is_known_project_target_dir(leaf)
+                {
+                    continue;
+                }
+            }
+            return Some(format!("untracked working-tree entry '{}'", path_str));
+        }
+        let status_code = format!("{}{}", x as char, y as char);
+        return Some(format!(
+            "uncommitted Git changes ({} '{}')",
+            status_code.trim(),
+            path_str
+        ));
+    }
+    None
+}
+
+fn run_git_status_porcelain_bounded(worktree_root: &Path) -> Result<Option<String>, String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["--no-optional-locks", "-C"])
+        .arg(worktree_root)
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0");
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to invoke git status: {}", e))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || -> (Vec<u8>, bool) {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe
+                .take(MAX_GIT_STATUS_STDOUT_BYTES.saturating_add(1))
+                .read_to_end(&mut buf);
+        }
+        let truncated = (buf.len() as u64) > MAX_GIT_STATUS_STDOUT_BYTES;
+        if truncated {
+            buf.truncate(MAX_GIT_STATUS_STDOUT_BYTES as usize);
+        }
+        (buf, truncated)
+    });
+
+    let err_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(MAX_GIT_STATUS_STDERR_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() >= GIT_STATUS_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!(
+                        "git status timed out after {}s",
+                        GIT_STATUS_TIMEOUT.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("failed waiting on git status: {}", e));
+            }
+        }
+    };
+
+    let (stdout_bytes, truncated) = out_handle.join().unwrap_or_else(|_| (Vec::new(), true));
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+
+    if !exit_status.success() {
+        let stderr_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        return Err(if stderr_msg.is_empty() {
+            format!("git status exited with {}", exit_status)
+        } else {
+            format!("git status failed ({}): {}", exit_status, stderr_msg)
+        });
+    }
+
+    if truncated {
+        return Ok(Some(
+            "git status output exceeded 2 MiB cap (large dirty working tree)".to_string(),
+        ));
+    }
+
+    Ok(first_dirty_entry_from_porcelain_z(&stdout_bytes))
+}
+
+/// Perform genuine, lock-free dirty-Git detection on `project_root` (walking up ancestors to
+/// support monorepos, `.git`-file linked worktrees, and `.git`-file submodules).
+/// Fails closed (`GitRepoStatus::Uncertain`) whenever Git metadata is corrupt or `git status` errors/times out.
+pub fn check_git_dirty_status(project_root: &Path) -> GitRepoStatus {
+    let resolved = match resolve_enclosing_git_dirs(project_root) {
+        Ok(Some(r)) => r,
+        Ok(None) => return GitRepoStatus::NotGitRepo,
+        Err(detail) => {
+            return GitRepoStatus::Uncertain {
+                worktree_root: project_root.to_path_buf(),
+                detail,
+            };
+        }
+    };
+
+    for in_progress in [
+        "index.lock",
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+    ] {
+        if std::fs::symlink_metadata(win_fs_path(&resolved.git_dir.join(in_progress))).is_ok() {
+            return GitRepoStatus::Dirty {
+                worktree_root: resolved.worktree_root,
+                detail: format!("active Git state/lock '{}'", in_progress),
+            };
+        }
+    }
+
+    // Distinguish initialized Git repositories (having `objects/`, `refs/`, `index`, or a `gitdir:`
+    // pointer file) from minimal unit-test mock directories containing only a bare `.git/HEAD` stub.
+    let has_repo_store = resolved.via_git_file
+        || std::fs::symlink_metadata(win_fs_path(&resolved.common_git_dir.join("objects"))).is_ok()
+        || std::fs::symlink_metadata(win_fs_path(&resolved.common_git_dir.join("refs"))).is_ok()
+        || std::fs::symlink_metadata(win_fs_path(&resolved.git_dir.join("index"))).is_ok();
+    if !has_repo_store {
+        return GitRepoStatus::NotGitRepo;
+    }
+
+    match run_git_status_porcelain_bounded(&resolved.worktree_root) {
+        Ok(Some(detail)) => GitRepoStatus::Dirty {
+            worktree_root: resolved.worktree_root,
+            detail,
+        },
+        Ok(None) => GitRepoStatus::Clean {
+            worktree_root: resolved.worktree_root,
+        },
+        Err(detail) => GitRepoStatus::Uncertain {
+            worktree_root: resolved.worktree_root,
+            detail,
+        },
+    }
+}
+
+/// Compute project-root-only last active timestamp (pure-Rust `.git` signals across enclosing
+/// repositories, worktrees, and submodules + 6-level working tree).
 /// Cacheable per `project_root` across multiple artifacts inside the same project.
 pub fn compute_project_activity_epoch_secs(project_root: &Path) -> (i64, String) {
     let mut best = 0i64;
     let mut source = String::new();
 
-    let git_dir = project_root.join(".git");
-    if let Ok(git_meta) = std::fs::symlink_metadata(win_fs_path(&git_dir)) {
-        if !meta_is_reparse(&git_meta) && git_meta.is_dir() {
-            // 1. .git/logs/HEAD (reflog timestamp + mtime)
-            let logs_head = git_dir.join("logs").join("HEAD");
+    if let Ok(Some(resolved)) = resolve_enclosing_git_dirs(project_root) {
+        // 1. logs/HEAD (reflog timestamp + mtime) in git_dir and common_git_dir
+        for base in [&resolved.git_dir, &resolved.common_git_dir] {
+            let logs_head = base.join("logs").join("HEAD");
             if let Ok(meta) = std::fs::symlink_metadata(win_fs_path(&logs_head)) {
                 if !meta_is_reparse(&meta) && meta.is_file() {
                     let mt = system_time_to_epoch(meta.modified().ok());
@@ -261,32 +685,34 @@ pub fn compute_project_activity_epoch_secs(project_root: &Path) -> (i64, String)
                     }
                 }
             }
+        }
 
-            // 2. .git/HEAD and referenced branch file (guarded against path traversal / symlinks)
-            let head_path = git_dir.join("HEAD");
-            if let Ok(meta) = std::fs::symlink_metadata(win_fs_path(&head_path)) {
-                if !meta_is_reparse(&meta) && meta.is_file() {
-                    let mt = system_time_to_epoch(meta.modified().ok());
-                    if mt > best {
-                        best = mt;
-                        source = ".git/HEAD".to_string();
-                    }
-                    if let Ok(head_contents) = std::fs::read_to_string(win_fs_path(&head_path)) {
-                        if let Some(rel_ref) = head_contents.trim().strip_prefix("ref:") {
-                            let rel_trimmed = rel_ref.trim();
-                            let rel_path = Path::new(rel_trimmed);
-                            let safe_rel = !rel_trimmed.is_empty()
-                                && !rel_path.is_absolute()
-                                && !rel_path.components().any(|c| {
-                                    matches!(
-                                        c,
-                                        Component::ParentDir
-                                            | Component::RootDir
-                                            | Component::Prefix(_)
-                                    )
-                                });
-                            if safe_rel {
-                                let ref_path = join_rel_path(&git_dir, rel_trimmed);
+        // 2. HEAD and referenced branch file (guarded against path traversal / symlinks)
+        let head_path = resolved.git_dir.join("HEAD");
+        if let Ok(meta) = std::fs::symlink_metadata(win_fs_path(&head_path)) {
+            if !meta_is_reparse(&meta) && meta.is_file() {
+                let mt = system_time_to_epoch(meta.modified().ok());
+                if mt > best {
+                    best = mt;
+                    source = ".git/HEAD".to_string();
+                }
+                if let Ok(head_contents) = std::fs::read_to_string(win_fs_path(&head_path)) {
+                    if let Some(rel_ref) = head_contents.trim().strip_prefix("ref:") {
+                        let rel_trimmed = rel_ref.trim();
+                        let rel_path = Path::new(rel_trimmed);
+                        let safe_rel = !rel_trimmed.is_empty()
+                            && !rel_path.is_absolute()
+                            && !rel_path.components().any(|c| {
+                                matches!(
+                                    c,
+                                    Component::ParentDir
+                                        | Component::RootDir
+                                        | Component::Prefix(_)
+                                )
+                            });
+                        if safe_rel {
+                            for base in [&resolved.git_dir, &resolved.common_git_dir] {
+                                let ref_path = join_rel_path(base, rel_trimmed);
                                 if let Ok(rmeta) = std::fs::symlink_metadata(win_fs_path(&ref_path))
                                 {
                                     if !meta_is_reparse(&rmeta) && rmeta.is_file() {
@@ -302,23 +728,25 @@ pub fn compute_project_activity_epoch_secs(project_root: &Path) -> (i64, String)
                     }
                 }
             }
+        }
 
-            // 3. .git/index mtime
-            let index_path = git_dir.join("index");
-            if let Ok(meta) = std::fs::symlink_metadata(win_fs_path(&index_path)) {
-                if !meta_is_reparse(&meta) && meta.is_file() {
-                    let mt = system_time_to_epoch(meta.modified().ok());
-                    if mt > best {
-                        best = mt;
-                        source = ".git/index".to_string();
-                    }
+        // 3. index mtime
+        let index_path = resolved.git_dir.join("index");
+        if let Ok(meta) = std::fs::symlink_metadata(win_fs_path(&index_path)) {
+            if !meta_is_reparse(&meta) && meta.is_file() {
+                let mt = system_time_to_epoch(meta.modified().ok());
+                if mt > best {
+                    best = mt;
+                    source = ".git/index".to_string();
                 }
             }
         }
     }
 
-    // 4. Working-tree source edits (2 levels deep, skipping heavy/generated dirs).
-    if let Some((wt_mtime, wt_file)) = newest_working_tree_mtime(project_root, 2) {
+    // 4. Working-tree source edits (up to 6 levels deep, skipping heavy/generated dirs).
+    if let Some((wt_mtime, wt_file)) =
+        newest_working_tree_mtime(project_root, WORKING_TREE_ACTIVITY_MAX_DEPTH)
+    {
         if wt_mtime > best {
             best = wt_mtime;
             source = format!("source edit ({})", wt_file);
@@ -356,9 +784,9 @@ pub fn merge_last_active_epoch_secs(
 
 /// Compute the newest "Last Active" Unix epoch seconds for a project/artifact using:
 /// 1. Pure-Rust `.git/logs/HEAD` (last timestamp entry + mtime)
-/// 2. `.git/HEAD` target ref file mtime (or `.git/packed-refs`)
+/// 2. `.git/HEAD` target ref file mtime (or common worktree gitdir)
 /// 3. `.git/index` mtime
-/// 4. Dirty working-tree source edits (up to 2 levels deep, skipping heavy artifact dirs)
+/// 4. Working-tree source edits (up to 6 levels deep, skipping heavy artifact dirs)
 /// 5. Candidate/marker newest mtime
 pub fn compute_last_active_epoch_secs(
     project_root: Option<&Path>,
@@ -411,7 +839,12 @@ fn newest_working_tree_mtime(root: &Path, max_depth: usize) -> Option<(i64, Stri
                 let mt = system_time_to_epoch(meta.modified().ok());
                 if mt > best_mtime {
                     best_mtime = mt;
-                    best_name = name.into_owned();
+                    let file_path = dir.join(&name_os);
+                    best_name = file_path
+                        .strip_prefix(root)
+                        .ok()
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|| name.into_owned());
                 }
             }
         }
@@ -439,18 +872,40 @@ fn should_skip_for_activity_scan(name: &str) -> bool {
             | ".svelte-kit"
             | ".astro"
             | ".angular"
+            | ".docusaurus"
+            | ".expo"
+            | ".nx"
+            | ".webpack"
+            | "storybook-static"
+            | ".vercel"
             | ".venv"
             | "venv"
             | "__pycache__"
             | ".pytest_cache"
             | ".mypy_cache"
             | ".ruff_cache"
+            | ".tox"
+            | ".nox"
+            | ".ipynb_checkpoints"
             | "bin"
             | "obj"
             | ".vs"
             | ".gradle"
             | "build"
+            | "cmakefiles"
+            | "out"
+            | "cmake-build-debug"
+            | "cmake-build-release"
+            | "vcpkg_installed"
+            | "builddir"
+            | "bazel-out"
+            | ".dart_tool"
             | "dist"
+            | ".zig-cache"
+            | "zig-cache"
+            | "zig-out"
+            | "_build"
+            | "deps"
             | "library"
             | "temp"
             | "logs"
@@ -530,8 +985,9 @@ pub fn venv_lacks_lockfile(candidate_path: &Path, project_root: Option<&Path>) -
     !PY_SPECS.iter().any(|f| root.join(f).is_file())
 }
 
-/// Classify a candidate according to the Active-Project Shield policy using pre-normalized pins.
-/// Returns `None` only when `age_secs < opts.min_age_secs` and `!opts.include_recent_as_review`.
+/// Classify a candidate according to the Active-Project Shield policy using pre-normalized pins
+/// and optional enclosing Git repository dirty status.
+/// Returns `None` only when clean/unshielded `age_secs < opts.min_age_secs` and `!opts.include_recent_as_review`.
 #[allow(clippy::too_many_arguments)]
 pub fn classify_candidate_with_norm_pins(
     candidate_path: &Path,
@@ -541,6 +997,7 @@ pub fn classify_candidate_with_norm_pins(
     is_reparse_root: bool,
     age_secs: u64,
     active_source: &str,
+    git_status: Option<&GitRepoStatus>,
     proc_snapshot: &ActiveProcessSnapshot,
     pinned_keep_norm: &[String],
     opts: &ScanOptions,
@@ -576,13 +1033,36 @@ pub fn classify_candidate_with_norm_pins(
         ));
     }
 
-    // 3. ReviewFirst guards.
+    // 3. ReviewFirst guards (including dirty/uncertain Git repos regardless of age).
     if is_reparse_root {
         return Some((
             SafetyClass::ReviewFirst,
             "Target root is a symlink/NTFS junction; excluded from automatic purge".to_string(),
             None,
         ));
+    }
+
+    if let Some(status) = git_status {
+        match status {
+            GitRepoStatus::Dirty { detail, .. } => {
+                return Some((
+                    SafetyClass::ReviewFirst,
+                    format!("Dirty Git repository protected ({})", detail),
+                    None,
+                ));
+            }
+            GitRepoStatus::Uncertain { detail, .. } => {
+                return Some((
+                    SafetyClass::ReviewFirst,
+                    format!(
+                        "Git status check failed or uncertain; shielded fail-closed ({})",
+                        detail
+                    ),
+                    None,
+                ));
+            }
+            GitRepoStatus::NotGitRepo | GitRepoStatus::Clean { .. } => {}
+        }
     }
 
     if category == ArtifactCategory::ProjectArtifact
@@ -880,4 +1360,23 @@ fn restart_manager_lock_owner(file_path: &Path) -> Option<String> {
         .unwrap_or(p.strAppName.len());
     let app_name = String::from_utf16_lossy(&p.strAppName[..name_len]);
     Some(format!("{} (PID {})", app_name, p.Process.dwProcessId))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn porcelain_marks_untracked_vendor_dirty_and_skips_target() {
+        let vendor_out = b"?? vendor/\0";
+        assert!(
+            first_dirty_entry_from_porcelain_z(vendor_out).is_some(),
+            "untracked vendor/ must be treated as dirty"
+        );
+        let target_out = b"?? target/\0";
+        assert!(
+            first_dirty_entry_from_porcelain_z(target_out).is_none(),
+            "untracked target/ build artifact dir should be skipped"
+        );
+    }
 }

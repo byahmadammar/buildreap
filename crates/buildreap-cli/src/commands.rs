@@ -308,10 +308,20 @@ fn print_scan_csv(report: &ScanReport) {
 }
 
 fn csv_escape(field: &str) -> String {
-    if field.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", field.replace('"', "\"\""))
+    let trimmed_start = field.trim_start_matches([' ', '\t']);
+    let formula_risk = trimmed_start
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'));
+    let neutralized = if formula_risk {
+        format!("'{}", field)
     } else {
         field.to_string()
+    };
+    if neutralized.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
+    } else {
+        neutralized
     }
 }
 
@@ -430,7 +440,18 @@ fn cmd_clean(args: CleanArgs) -> Result<(), String> {
                 e
             )
         })?;
-        let mode = mode_override.unwrap_or(plan.mode_hint);
+        if let Some(requested) = mode_override {
+            if requested != plan.mode_hint {
+                return Err(format!(
+                    "cleanup mode mismatch: plan '{}' was signed for {:?} and cannot be executed as {:?} (mode escalation is forbidden; generate a fresh dry-run plan for {:?})",
+                    plan_path.display(),
+                    plan.mode_hint,
+                    requested,
+                    requested
+                ));
+            }
+        }
+        let mode = plan.mode_hint;
         verify_plan_integrity(&plan, !args.allow_review, Some(&data_dir))
             .map_err(|e| format!("plan integrity check failed: {}", e))?;
 
@@ -1035,5 +1056,16 @@ mod tests {
         assert_eq!(opts.min_age_secs, 7 * 86_400);
         assert!(opts.include_ai_caches);
         assert!(opts.include_global_caches);
+    }
+
+    #[test]
+    fn csv_escape_neutralizes_spreadsheet_formulas() {
+        assert_eq!(csv_escape("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+        assert_eq!(csv_escape("+1+1"), "'+1+1");
+        assert_eq!(csv_escape("-2+3"), "'-2+3");
+        assert_eq!(csv_escape("@SUM(1,2)"), "\"'@SUM(1,2)\"");
+        assert_eq!(csv_escape("  =SUM(A1:A2)"), "'  =SUM(A1:A2)");
+        assert_eq!(csv_escape("normal_label"), "normal_label");
+        assert_eq!(csv_escape("a,b"), "\"a,b\"");
     }
 }

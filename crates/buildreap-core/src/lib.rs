@@ -6,8 +6,13 @@ mod rules;
 mod scanner;
 mod shield;
 
+pub use ai_bloat::verify_non_project_rule_target;
 pub use model::*;
-pub use shield::{compute_project_activity_epoch_secs, probe_candidate_locks};
+pub use rules::{is_known_project_target_dir, matches_verified_project_artifact};
+pub use shield::{
+    check_git_dirty_status, compute_project_activity_epoch_secs, probe_candidate_locks,
+    ActiveProcessSnapshot, GitRepoStatus,
+};
 
 use std::path::{Path, PathBuf};
 
@@ -352,16 +357,13 @@ mod tests {
             vec![2u8; 8192],
         )
         .unwrap();
-        fs::write(
-            ollama_models.join("blobs").join("sha256-orphan"),
-            vec![3u8; 2048],
-        )
-        .unwrap();
+        let orphan_blob = ollama_models.join("blobs").join("sha256-orphan");
+        fs::write(&orphan_blob, vec![3u8; 2048]).unwrap();
 
-        // LM Studio
+        // LM Studio anchored inside `.cache/lm-studio/...`
         let lms_dir = tmp
             .path()
-            .join("ai-models")
+            .join(".cache")
             .join("lm-studio")
             .join("DeepSeek-R1-Distill-Qwen-14B-GGUF");
         fs::create_dir_all(&lms_dir).unwrap();
@@ -377,7 +379,7 @@ mod tests {
             max_depth: Some(8),
         };
         let report = scan(&opts);
-        assert_eq!(report.items.len(), 3, "got items: {:?}", report.items);
+        assert_eq!(report.items.len(), 4, "got items: {:?}", report.items);
 
         let hf = report
             .items
@@ -385,14 +387,25 @@ mod tests {
             .find(|i| i.ecosystem == "HuggingFace")
             .unwrap();
         assert!(hf.label.contains("Llama-3.3-70B-Instruct"));
+        assert_eq!(hf.safety, SafetyClass::ReviewFirst);
 
-        let ollama = report
+        let ollama_store = report
             .items
             .iter()
-            .find(|i| i.ecosystem == "Ollama")
+            .find(|i| i.path == ollama_models)
             .unwrap();
-        assert!(ollama.label.contains("deepseek-r1:14b"));
-        assert!(ollama.anchor_proof.contains("1 orphaned blob"));
+        assert!(ollama_store.label.contains("deepseek-r1:14b"));
+        assert!(ollama_store.anchor_proof.contains("1 orphaned blob"));
+        assert_eq!(ollama_store.safety, SafetyClass::ReviewFirst);
+
+        let ollama_orphan = report
+            .items
+            .iter()
+            .find(|i| i.path == orphan_blob)
+            .expect("orphan blob emitted separately");
+        assert_eq!(ollama_orphan.ecosystem, "Ollama");
+        assert_eq!(ollama_orphan.safety, SafetyClass::SafeStale);
+        assert_eq!(ollama_orphan.logical_bytes, 2048);
 
         let lms = report
             .items
@@ -400,6 +413,7 @@ mod tests {
             .find(|i| i.ecosystem == "LM Studio")
             .unwrap();
         assert!(lms.anchor_proof.contains("model.gguf"));
+        assert_eq!(lms.safety, SafetyClass::ReviewFirst);
     }
 
     #[test]
@@ -440,15 +454,17 @@ mod tests {
 
     #[test]
     fn shield_marks_pinned_and_lockless_venv_and_dirty_git() {
+        use std::process::Command;
+
         let tmp = tempdir().unwrap();
 
-        // Pinned Rust project
+        // 1. Pinned Rust project
         let pinned_proj = tmp.path().join("pinned");
         fs::create_dir_all(pinned_proj.join("target")).unwrap();
         fs::write(pinned_proj.join("Cargo.toml"), "[package]\nname=\"p\"\n").unwrap();
         fs::write(pinned_proj.join("target").join("CACHEDIR.TAG"), "sig").unwrap();
 
-        // Lockless Python .venv
+        // 2. Lockless Python .venv
         let py_proj = tmp.path().join("py_nolock");
         fs::create_dir_all(py_proj.join(".venv")).unwrap();
         fs::write(py_proj.join("setup.py"), "").unwrap();
@@ -458,9 +474,63 @@ mod tests {
         )
         .unwrap();
 
+        // 3. Genuine initialized Git repository with uncommitted modification (`min_age_secs: 0`
+        //    proves dirty Git shields the project regardless of age!)
+        let dirty_repo = tmp.path().join("dirty_git_repo");
+        fs::create_dir_all(dirty_repo.join("src")).unwrap();
+        fs::create_dir_all(dirty_repo.join("target")).unwrap();
+        fs::write(dirty_repo.join(".gitignore"), "/target/\n").unwrap();
+        fs::write(
+            dirty_repo.join("Cargo.toml"),
+            "[package]\nname=\"dirty\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(dirty_repo.join("src/lib.rs"), "pub fn v1() {}\n").unwrap();
+        fs::write(dirty_repo.join("target/CACHEDIR.TAG"), "sig").unwrap();
+
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dirty_repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "add",
+                ".gitignore",
+                "Cargo.toml",
+                "src/lib.rs",
+            ])
+            .current_dir(&dirty_repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .current_dir(&dirty_repo)
+            .status()
+            .unwrap()
+            .success());
+
+        // Modify tracked file WITHOUT committing -> repo is now genuinely dirty!
+        fs::write(dirty_repo.join("src/lib.rs"), "pub fn v2_dirty() {}\n").unwrap();
+
         let opts = ScanOptions {
             roots: vec![tmp.path().to_path_buf()],
-            min_age_secs: 14 * 86_400,
+            min_age_secs: 0, // even at 0s threshold, dirty Git MUST stay ReviewFirst!
             include_ai_caches: false,
             include_global_caches: false,
             include_recent_as_review: true,
@@ -482,6 +552,18 @@ mod tests {
             .unwrap();
         assert_eq!(py_item.safety, SafetyClass::ReviewFirst);
         assert!(py_item.safety_reason.contains("no lockfile"));
+
+        let dirty_item = report
+            .items
+            .iter()
+            .find(|i| i.path == dirty_repo.join("target"))
+            .unwrap();
+        assert_eq!(dirty_item.safety, SafetyClass::ReviewFirst);
+        assert!(
+            dirty_item.safety_reason.contains("Dirty Git repository"),
+            "expected dirty Git reason, got: {}",
+            dirty_item.safety_reason
+        );
     }
 
     #[cfg(windows)]
@@ -589,16 +671,23 @@ mod tests {
     }
 
     #[test]
-    fn standalone_gguf_is_review_first_while_lm_studio_is_safe_stale() {
+    fn standalone_and_lm_studio_gguf_default_to_review_first_and_require_cache_ancestry() {
         let tmp = tempdir().unwrap();
 
+        // 1. Standalone GGUF outside LM Studio
         let custom_dir = tmp.path().join("my_weights");
         fs::create_dir_all(&custom_dir).unwrap();
         fs::write(custom_dir.join("custom-finetune.gguf"), vec![1u8; 1024]).unwrap();
 
+        // 2. Un-anchored `lm-studio` directory without `.cache` / `.lmstudio` / `AppData`
+        let unanchored_lms = tmp.path().join("lm-studio").join("decoy-GGUF");
+        fs::create_dir_all(&unanchored_lms).unwrap();
+        fs::write(unanchored_lms.join("decoy.gguf"), vec![3u8; 1024]).unwrap();
+
+        // 3. Properly anchored `.lmstudio/models/...` GGUF directory
         let lms_dir = tmp
             .path()
-            .join("lm-studio")
+            .join(".lmstudio")
             .join("models")
             .join("org")
             .join("model-GGUF");
@@ -615,14 +704,22 @@ mod tests {
             max_depth: Some(8),
         };
         let report = scan(&opts);
-        assert_eq!(report.items.len(), 2, "got items: {:?}", report.items);
+        assert_eq!(report.items.len(), 3, "got items: {:?}", report.items);
 
         let custom = report.items.iter().find(|i| i.path == custom_dir).unwrap();
         assert_eq!(custom.safety, SafetyClass::ReviewFirst);
         assert_eq!(custom.ecosystem, "Local GGUF");
 
+        let decoy = report
+            .items
+            .iter()
+            .find(|i| i.path == unanchored_lms)
+            .unwrap();
+        assert_eq!(decoy.safety, SafetyClass::ReviewFirst);
+        assert_eq!(decoy.ecosystem, "Local GGUF");
+
         let lms = report.items.iter().find(|i| i.path == lms_dir).unwrap();
-        assert_eq!(lms.safety, SafetyClass::SafeStale);
+        assert_eq!(lms.safety, SafetyClass::ReviewFirst);
         assert_eq!(lms.ecosystem, "LM Studio");
     }
 
@@ -630,9 +727,15 @@ mod tests {
     fn detects_modern_ai_and_global_cache_targets() {
         let tmp = tempdir().unwrap();
 
-        // 1. `.ollama/models` (leading dot!)
+        // 1. `.ollama/models` (leading dot, with 1 installed model + 1 unreferenced orphan blob!)
         let dot_ollama = tmp.path().join(".ollama").join("models");
-        fs::create_dir_all(dot_ollama.join("manifests").join("local").join("qwen")).unwrap();
+        let qwen_dir = dot_ollama.join("manifests").join("local").join("qwen");
+        fs::create_dir_all(&qwen_dir).unwrap();
+        fs::write(
+            qwen_dir.join("latest"),
+            r#"{"config":{"digest":"sha256:referenced"}}"#,
+        )
+        .unwrap();
         fs::create_dir_all(dot_ollama.join("blobs")).unwrap();
         fs::write(dot_ollama.join("blobs").join("sha256-aaa"), vec![1u8; 512]).unwrap();
 
@@ -979,6 +1082,371 @@ mod tests {
         println!(
             "BENCH buildreap scan_4k_files={elapsed_ms:.2}ms dirs={}",
             report.dirs_visited
+        );
+    }
+
+    #[test]
+    fn dirty_git_protects_worktrees_submodules_monorepos_and_deep_edits() {
+        use std::process::Command;
+
+        let tmp = tempdir().unwrap();
+
+        let git_run = |cwd: &Path, args: &[&str]| {
+            let st = Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .current_dir(cwd)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {:?} failed in {:?}", args, cwd);
+        };
+
+        // 1. Monorepo with sub-package `packages/web/node_modules`:
+        //    First clean -> SafeStale at min_age_secs=0; then dirty at monorepo root -> ReviewFirst!
+        let mono = tmp.path().join("monorepo");
+        let pkg_web = mono.join("packages").join("web");
+        fs::create_dir_all(pkg_web.join("node_modules").join(".bin")).unwrap();
+        fs::write(mono.join(".gitignore"), "node_modules/\ntarget/\n").unwrap();
+        fs::write(pkg_web.join("package.json"), r#"{"name":"web"}"#).unwrap();
+        fs::write(mono.join("README.md"), "# Monorepo\n").unwrap();
+        git_run(&mono, &["init", "-q"]);
+        git_run(&mono, &["add", "."]);
+        git_run(&mono, &["commit", "-q", "-m", "clean init"]);
+
+        let clean_report = scan(&ScanOptions {
+            roots: vec![mono.clone()],
+            min_age_secs: 0,
+            include_ai_caches: false,
+            include_global_caches: false,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(8),
+        });
+        let clean_nm = clean_report
+            .items
+            .iter()
+            .find(|i| i.path == pkg_web.join("node_modules"))
+            .unwrap();
+        assert_eq!(clean_nm.safety, SafetyClass::SafeStale);
+
+        // Add an untracked file in monorepo root -> sub-package `packages/web/node_modules` MUST become ReviewFirst!
+        fs::write(mono.join("uncommitted_notes.md"), "WIP").unwrap();
+        let dirty_mono_report = scan(&ScanOptions {
+            roots: vec![mono.clone()],
+            min_age_secs: 0,
+            include_ai_caches: false,
+            include_global_caches: false,
+            include_recent_as_review: false, // Even with include_recent_as_review=false, dirty Git MUST surface as ReviewFirst!
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(8),
+        });
+        let dirty_nm = dirty_mono_report
+            .items
+            .iter()
+            .find(|i| i.path == pkg_web.join("node_modules"))
+            .unwrap();
+        assert_eq!(dirty_nm.safety, SafetyClass::ReviewFirst);
+        assert!(dirty_nm.safety_reason.contains("Dirty Git repository"));
+
+        // 2. Linked Git worktree (`.git` is a regular file containing `gitdir: ...`)!
+        let main_repo = tmp.path().join("wt_main");
+        fs::create_dir_all(main_repo.join("src")).unwrap();
+        fs::write(main_repo.join(".gitignore"), "/target/\n").unwrap();
+        fs::write(
+            main_repo.join("Cargo.toml"),
+            "[package]\nname=\"wtm\"\nversion=\"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(main_repo.join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+        git_run(&main_repo, &["init", "-q"]);
+        git_run(&main_repo, &["add", "."]);
+        git_run(&main_repo, &["commit", "-q", "-m", "base"]);
+
+        let linked_wt = tmp.path().join("wt_linked");
+        git_run(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat-branch",
+                &linked_wt.to_string_lossy(),
+            ],
+        );
+        assert!(
+            linked_wt.join(".git").is_file(),
+            "linked worktree must use .git pointer file"
+        );
+        fs::create_dir_all(linked_wt.join("target")).unwrap();
+        fs::write(linked_wt.join("target/CACHEDIR.TAG"), "sig").unwrap();
+
+        // Clean linked worktree -> SafeStale at min_age_secs=0
+        assert!(matches!(
+            check_git_dirty_status(&linked_wt),
+            GitRepoStatus::Clean { .. }
+        ));
+        // Dirty linked worktree -> Dirty & shielded as ReviewFirst!
+        fs::write(linked_wt.join("src/lib.rs"), "pub fn dirty_wt() {}\n").unwrap();
+        assert!(matches!(
+            check_git_dirty_status(&linked_wt),
+            GitRepoStatus::Dirty { .. }
+        ));
+        let wt_report = scan(&ScanOptions {
+            roots: vec![linked_wt.clone()],
+            min_age_secs: 0,
+            include_ai_caches: false,
+            include_global_caches: false,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(6),
+        });
+        let wt_item = wt_report
+            .items
+            .iter()
+            .find(|i| i.path == linked_wt.join("target"))
+            .unwrap();
+        assert_eq!(wt_item.safety, SafetyClass::ReviewFirst);
+
+        // 3. Corrupt `.git` gitdir pointer file -> fails closed as Uncertain -> ReviewFirst!
+        let corrupt_wt = tmp.path().join("corrupt_wt");
+        fs::create_dir_all(corrupt_wt.join("target")).unwrap();
+        fs::write(
+            corrupt_wt.join(".git"),
+            "gitdir: /nonexistent/gitdir/path\n",
+        )
+        .unwrap();
+        fs::write(corrupt_wt.join("Cargo.toml"), "[package]\nname=\"c\"\n").unwrap();
+        fs::write(corrupt_wt.join("target/CACHEDIR.TAG"), "sig").unwrap();
+        assert!(matches!(
+            check_git_dirty_status(&corrupt_wt),
+            GitRepoStatus::Uncertain { .. }
+        ));
+        let corrupt_report = scan(&ScanOptions {
+            roots: vec![corrupt_wt.clone()],
+            min_age_secs: 0,
+            include_ai_caches: false,
+            include_global_caches: false,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(6),
+        });
+        assert_eq!(corrupt_report.items[0].safety, SafetyClass::ReviewFirst);
+
+        // 4. Depth-4 source edit (`crates/engine/src/deep/mod.rs`) detected by newest_working_tree_mtime
+        //    even when root `Cargo.toml` and `target/CACHEDIR.TAG` are 30 days old!
+        let deep_proj = tmp.path().join("deep_non_git");
+        let deep_src = deep_proj
+            .join("crates")
+            .join("engine")
+            .join("src")
+            .join("deep");
+        fs::create_dir_all(&deep_src).unwrap();
+        fs::create_dir_all(deep_proj.join("target")).unwrap();
+        let deep_toml = deep_proj.join("Cargo.toml");
+        let deep_tag = deep_proj.join("target/CACHEDIR.TAG");
+        fs::write(&deep_toml, "[package]\nname=\"deep\"\n").unwrap();
+        fs::write(&deep_tag, "sig").unwrap();
+        let thirty_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&deep_toml)
+            .unwrap()
+            .set_modified(thirty_days_ago)
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&deep_tag)
+            .unwrap()
+            .set_modified(thirty_days_ago)
+            .unwrap();
+        fs::write(deep_src.join("mod.rs"), "pub fn edited_deep() {}\n").unwrap();
+        let (epoch, src_desc) = compute_project_activity_epoch_secs(&deep_proj);
+        assert!(epoch > 0);
+        assert!(
+            src_desc.contains("crates/engine/src/deep/mod.rs"),
+            "expected depth-4 source edit detection, got: {}",
+            src_desc
+        );
+        let deep_report = scan(&ScanOptions {
+            roots: vec![deep_proj.clone()],
+            min_age_secs: 14 * 86_400,
+            include_ai_caches: false,
+            include_global_caches: false,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(6),
+        });
+        assert_eq!(deep_report.items[0].safety, SafetyClass::ReviewFirst);
+    }
+
+    #[test]
+    fn unanchored_whisper_torch_and_agent_dirs_never_match_while_anchored_do() {
+        let tmp = tempdir().unwrap();
+
+        // Decoys that MUST NEVER match (research checkpoints, ML source code, project tmp):
+        let research_whisper = tmp.path().join("Research").join("whisper");
+        fs::create_dir_all(&research_whisper).unwrap();
+        fs::write(research_whisper.join("best.pt"), vec![1u8; 2048]).unwrap();
+
+        let ml_repo_torch = tmp.path().join("code").join("my-ml").join("torch");
+        fs::create_dir_all(ml_repo_torch.join("kernels")).unwrap();
+        fs::write(ml_repo_torch.join("kernels").join("attn.cu"), b"__global__").unwrap();
+
+        let repo_agent_tmp = tmp.path().join("Projects").join("antigravity").join("tmp");
+        fs::create_dir_all(&repo_agent_tmp).unwrap();
+        fs::write(repo_agent_tmp.join("fixture.json"), b"{}").unwrap();
+
+        // Legitimate `.cache`-anchored caches that MUST match:
+        let real_whisper = tmp.path().join(".cache").join("whisper");
+        fs::create_dir_all(&real_whisper).unwrap();
+        fs::write(real_whisper.join("large-v3.pt"), vec![2u8; 2048]).unwrap();
+
+        let real_torch = tmp.path().join(".cache").join("torch");
+        fs::create_dir_all(real_torch.join("hub").join("checkpoints")).unwrap();
+        fs::write(
+            real_torch
+                .join("hub")
+                .join("checkpoints")
+                .join("resnet.pth"),
+            vec![3u8; 2048],
+        )
+        .unwrap();
+
+        let real_agent = tmp
+            .path()
+            .join(".cache")
+            .join("antigravity")
+            .join("browser_sandbox");
+        fs::create_dir_all(&real_agent).unwrap();
+        fs::write(real_agent.join("session.log"), b"ok").unwrap();
+
+        let report = scan(&ScanOptions {
+            roots: vec![tmp.path().to_path_buf()],
+            min_age_secs: 0,
+            include_ai_caches: true,
+            include_global_caches: true,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(8),
+        });
+
+        let paths: Vec<&Path> = report.items.iter().map(|i| i.path.as_path()).collect();
+        assert!(!paths.contains(&research_whisper.as_path()));
+        assert!(!paths.contains(&ml_repo_torch.as_path()));
+        assert!(!paths.contains(&repo_agent_tmp.as_path()));
+        assert!(paths.contains(&real_whisper.as_path()));
+        assert!(paths.contains(&real_torch.as_path()));
+        assert!(paths.contains(&real_agent.as_path()));
+
+        // Also test live rule verification (`BR-C1`): forged `project_root: None` on decoys or project rules fails!
+        assert!(verify_non_project_rule_target(&research_whisper, "ai-pytorch-whisper").is_err());
+        assert!(verify_non_project_rule_target(&ml_repo_torch, "ai-pytorch-whisper").is_err());
+        assert!(verify_non_project_rule_target(&real_whisper, "rust-cargo-target").is_err());
+        assert!(verify_non_project_rule_target(&real_whisper, "unknown-rule").is_err());
+        assert!(verify_non_project_rule_target(&real_whisper, "ai-pytorch-whisper").is_ok());
+        assert!(verify_non_project_rule_target(&real_torch, "ai-pytorch-whisper").is_ok());
+        assert!(verify_non_project_rule_target(&real_agent, "ai-agent-scratch-cache").is_ok());
+    }
+
+    #[test]
+    fn appdata_local_temp_descendants_never_falsely_anchor_ai_caches() {
+        let tmp = tempdir().unwrap();
+        let appdata_local = tmp.path().join("AppData").join("Local");
+
+        // Nested under AppData/Local/Temp — must NOT inherit AppData cache ancestry!
+        let temp_job = appdata_local.join("Temp").join("job1");
+        let temp_whisper = temp_job.join("Research").join("whisper");
+        fs::create_dir_all(&temp_whisper).unwrap();
+        fs::write(temp_whisper.join("best.pt"), vec![1u8; 2048]).unwrap();
+
+        let temp_agent = temp_job.join("Projects").join("antigravity").join("tmp");
+        fs::create_dir_all(&temp_agent).unwrap();
+        fs::write(temp_agent.join("fixture.json"), b"{}").unwrap();
+
+        let temp_lms = temp_job.join("lm-studio").join("decoy-GGUF");
+        fs::create_dir_all(&temp_lms).unwrap();
+        fs::write(temp_lms.join("decoy.gguf"), vec![1u8; 1024]).unwrap();
+
+        // Direct children of AppData/Local — MUST anchor legitimately!
+        let direct_whisper = appdata_local.join("whisper");
+        fs::create_dir_all(&direct_whisper).unwrap();
+        fs::write(direct_whisper.join("small.pt"), vec![2u8; 2048]).unwrap();
+
+        let direct_agent = appdata_local.join("claude-code").join("cache");
+        fs::create_dir_all(&direct_agent).unwrap();
+        fs::write(direct_agent.join("index.json"), b"{}").unwrap();
+
+        let direct_lms = appdata_local
+            .join("LM Studio")
+            .join("models")
+            .join("org")
+            .join("model-GGUF");
+        fs::create_dir_all(&direct_lms).unwrap();
+        fs::write(direct_lms.join("model.gguf"), vec![2u8; 1024]).unwrap();
+
+        let report = scan(&ScanOptions {
+            roots: vec![appdata_local],
+            min_age_secs: 0,
+            include_ai_caches: true,
+            include_global_caches: true,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(10),
+        });
+
+        let paths: Vec<&Path> = report.items.iter().map(|i| i.path.as_path()).collect();
+        assert!(!paths.contains(&temp_whisper.as_path()));
+        assert!(!paths.contains(&temp_agent.as_path()));
+        assert!(paths.contains(&direct_whisper.as_path()));
+        assert!(paths.contains(&direct_agent.as_path()));
+
+        let decoy = report.items.iter().find(|i| i.path == temp_lms).unwrap();
+        assert_eq!(decoy.ecosystem, "Local GGUF");
+
+        let real_lms = report.items.iter().find(|i| i.path == direct_lms).unwrap();
+        assert_eq!(real_lms.ecosystem, "LM Studio");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reparse_scan_roots_warn_and_skip_protected_or_direct_cache_targets() {
+        let tmp = tempdir().unwrap();
+
+        // 1. Symlink pointing into `.git` -> must be skipped with warning!
+        let git_secret = tmp.path().join("repo").join(".git");
+        fs::create_dir_all(&git_secret).unwrap();
+        let link_to_git = tmp.path().join("git_link");
+        std::os::unix::fs::symlink(&git_secret, &link_to_git).unwrap();
+
+        // 2. Symlink pointing directly to `.npm` cache -> must NOT emit the symlink root as a deletable cache!
+        let real_npm = tmp.path().join("real_home").join(".npm");
+        fs::create_dir_all(real_npm.join("_cacache")).unwrap();
+        let npm_link = tmp.path().join(".npm");
+        std::os::unix::fs::symlink(&real_npm, &npm_link).unwrap();
+
+        // 3. Broken symlink -> must warn gracefully without panicking.
+        let broken_link = tmp.path().join("broken_root");
+        std::os::unix::fs::symlink(tmp.path().join("missing_dest"), &broken_link).unwrap();
+
+        let report = scan(&ScanOptions {
+            roots: vec![link_to_git, npm_link.clone(), broken_link],
+            min_age_secs: 0,
+            include_ai_caches: true,
+            include_global_caches: true,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(6),
+        });
+        assert!(
+            !report.items.iter().any(|i| i.path == npm_link),
+            "symlinked scan root itself must not be emitted as a deletable cache target"
+        );
+        assert!(
+            report.warnings.len() >= 3,
+            "warnings: {:?}",
+            report.warnings
         );
     }
 }

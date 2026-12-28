@@ -33,7 +33,10 @@ A single portable Windows x64 binary (`buildreap.exe`) combining a native GPU de
 
 Most disk cleaners count logical file sizes, ignore `pnpm` hardlinks, traverse NTFS junctions into personal folders, and miss local LLM caches completely. BuildReap enforces explicit filesystem invariants before deleting a single byte:
 
-- **74 Verified Artifact & Cache Rules** (`59` project rules + `10` global package caches + `5` local AI model caches). Every project rule requires *both* a sibling manifest (`Cargo.toml`, `package.json`, `pyproject.toml`, `*.csproj`) *and* an internal tool marker (`CACHEDIR.TAG`, `.rustc_info.json`, `CMakeCache.txt`, `BUILD_ID`). Decoy folders like `marketing/target/q4_goals.xlsx` never match.
+- **77 Verified Artifact & Cache Rules** (`59` project rules + `12` global package caches + `6` local AI model caches). Every project rule requires *both* a sibling manifest (`Cargo.toml`, `package.json`, `pyproject.toml`, `*.csproj`) *and* an internal tool marker (`CACHEDIR.TAG`, `.rustc_info.json`, `CMakeCache.txt`, `BUILD_ID`). Decoy folders like `marketing/target/q4_goals.xlsx` never match.
+- **Active-Project Shield**: Real dirty-Git detection (including worktrees, submodules, and monorepo ancestors), deep working-tree source edit scanning, running process checks (`cargo`, `rustc`, `ollama`, `node`, `python`, etc.), and active lockfile detection (`Cargo.lock`/`.cargo-lock`, Gradle locks, etc.) shield active work regardless of age.
+- **Hard-Safe Cleanup Guarantees**: Downloaded AI model weights default to `ReviewFirst`; MCP is strictly `recycle_bin`-only with a 24h `older_than` floor, session-issued plan registry (15m TTL), no mode override, and `<data_dir>/plans/` confinement (compatible with Scoop `current\`/`data\` junctions); `RecycleBin` pre-checks UTF-16 `MAX_PATH` across the entire subtree and volume Recycle Bin capacity/policy before touching nested stubs.
+- **Tamper-Evident Cleanup Plans**: Deterministic SHA-256 plan hashes bind `schema_version`, `mode_hint`, `created_at_utc` (24h TTL), and sorted entries. Plan mode escalation (`RecycleBin` → `FastPurge`) is strictly rejected.
 - **Local AI Model & Package Cache Inspector** — Detects stale HuggingFace `hub` models, Ollama blobs and manifests, LM Studio `.gguf` directories, PyTorch/Whisper caches, and `uv`, `pip`, `npm`, `pnpm`, `yarn`, `cargo`, `nuget`, `gradle`, and `ms-playwright` caches. Standalone un-anchored `.gguf` folders default to `ReviewFirst`.
 - **True Physical Reclaim Math (NTFS Hardlink-Aware)** — Uses Win32 `GetCompressedFileSizeW` and `GetFileInformationByHandle` (`vol_serial`, `file_index`, `nNumberOfLinks`) so intra-candidate hardlinks count once and externally shared `pnpm` store links contribute `0` to `reclaimable_bytes`.
 - **Active-Project Shield** — Protects dirty or recently edited Git repositories, folders with open Win32 file locks (`dwShareMode = 0` + Restart Manager lookup), lockless `.venv` folders (`ReviewFirst`), and user-pinned paths in portable `data/keep_list.json`.
@@ -70,7 +73,7 @@ Most disk cleaners count logical file sizes, ignore `pnpm` hardlinks, traverse N
 
 | Capability | BuildReap `v1.1.0` | `cargo-sweep` | `npkill` | `kondo` |
 | --- | :---: | :---: | :---: | :---: |
-| Multi-ecosystem rules | ✅ 74 rules | Rust only | JS/Node only | ✅ Multi-ecosystem |
+| Multi-ecosystem rules | ✅ 77 rules | Rust only | JS/Node only | ✅ Multi-ecosystem |
 | Local AI model caches (HuggingFace, Ollama, LM Studio) | ✅ | ❌ | ❌ | ❌ |
 | NTFS hardlink & `pnpm` physical reclaim math | ✅ Verified | ❌ | ❌ | Not verified* |
 | Active-project shield (Win32 locks, dirty Git, keep-list) | ✅ Verified | ❌ | ❌ | ❌ |
@@ -122,13 +125,14 @@ buildreap clean D:\Projects --older-than 14d --dry-run --out-plan plan.json
 # Execute an approved plan to the Windows Recycle Bin (default safe mode)
 buildreap clean --plan plan.json --recycle
 
-# Fast parallel permanent purge (explicit opt-in)
-buildreap clean --plan plan.json --purge
+# Fast parallel permanent purge (explicit opt-in; plan must be signed for --purge)
+buildreap clean D:\Projects --older-than 14d --purge --dry-run --out-plan purge-plan.json
+buildreap clean --plan purge-plan.json --purge
 
 # Protect a project forever in portable data/keep_list.json
 buildreap keep add D:\Projects\mission-critical --note "active release"
 
-# Print diagnostics, drives, rule count (74), AI cache roots, and MCP snippet
+# Print diagnostics, drives, rule count (77), AI cache roots, and MCP snippet
 buildreap doctor
 ```
 
@@ -166,7 +170,7 @@ claude mcp add buildreap -- buildreap mcp
 
 ## Security & Verification
 
-Every build compiles offline-clean with static CRT (`+crt-static`) and `--remap-path-prefix` (zero leaked build paths), audited across `340` transitive crates with `0` copyleft licenses. All `56` automated workspace and adversarial tests ([`tests/adversarial_suite.rs`](tests/adversarial_suite.rs)) verify:
+Every build compiles offline-clean with static CRT (`+crt-static`) and `--remap-path-prefix` (zero leaked build paths), audited across `340` transitive crates with `0` copyleft licenses. Automated workspace and adversarial tests ([`tests/adversarial_suite.rs`](tests/adversarial_suite.rs); `51` Linux unit tests across `buildreap-core`, `buildreap-engine`, and `buildreap-mcp` plus Windows adversarial suites) verify:
 
 1. NTFS junction escape canaries survive both `FastPurge` and `RecycleBin` byte-for-byte
 2. 1-character `plan_sha256` tampering (`InvalidPlanHash`) and post-plan mtime swaps (`ToctouMismatch`) fail closed
@@ -201,7 +205,7 @@ cargo test --workspace --locked
 أداة **BuildReap** هي ملف تنفيذي واحد محمول لنظام Windows (`buildreap.exe`) مكتوب بلغة Rust بدون تثبيت وبدون Telemetry (تتبع)، لاسترداد المساحة من مخلفات البناء ونماذج الذكاء الاصطناعي المحلية بأمان صارم.
 
 ### أبرز المزايا
-- **74 قاعدة تحقق موثّقة:** لا يطابق أي مجلد `target/` أو `build/` عشوائي إلا بوجود ملف المشروع (`Cargo.toml` أو `package.json`) مع علامة داخلية مثل `CACHEDIR.TAG`، فتبقى مجلداتك الشخصية محمية تمامًا.
+- **77 قاعدة تحقق موثّقة:** لا يطابق أي مجلد `target/` أو `build/` عشوائي إلا بوجود ملف المشروع (`Cargo.toml` أو `package.json`) مع علامة داخلية مثل `CACHEDIR.TAG`، فتبقى مجلداتك الشخصية محمية تمامًا.
 - **كشف مخلفات نماذج الذكاء الاصطناعي:** يفحص كاش `HuggingFace` و`Ollama` و`LM Studio` (`*.gguf`) إلى جانب `cargo` و`pnpm` و`uv` و`pip` و`gradle`.
 - **حساب المساحة الفعلي على NTFS:** يحسب المساحة القابلة للاسترداد فعليًا عبر Win32 APIs مع استبعاد الروابط الصلبة (`hardlinks`) المشتركة مع `pnpm`.
 - **حماية المشاريع النشطة والـ Git:** يمنع المساس بالمستودعات التي تحتوي تعديلات غير محفوظة (`dirty Git`) أو ملفات مقفلة أو مسارات مثبتة في `keep_list.json`.

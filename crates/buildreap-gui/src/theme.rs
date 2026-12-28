@@ -240,7 +240,6 @@ fn load_system_fonts(ctx: &Context) {
         ("win_segoeui", "segoeui.ttf"),
         ("win_tahoma", "tahoma.ttf"),
         ("win_arial", "arial.ttf"),
-        ("win_segoeuib", "segoeuib.ttf"),
     ];
 
     let mut loaded_names: Vec<String> = Vec::new();

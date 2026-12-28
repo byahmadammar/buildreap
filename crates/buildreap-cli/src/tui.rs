@@ -85,12 +85,15 @@ pub struct TuiState {
     pub search_query: String,
     pub search_active: bool,
     pub modal: ActiveModal,
+    pub keep_list_warning: Option<String>,
     pub status_toast: String,
     pub should_quit: bool,
 }
 
 impl TuiState {
     pub fn new(scan_opts: ScanOptions, data_dir: PathBuf) -> Self {
+        let keep_list = load_keep_list(Some(&data_dir));
+        let keep_list_warning = keep_list.warning;
         let report = scan(&scan_opts);
         let drive_info = report
             .scanned_roots
@@ -107,6 +110,15 @@ impl TuiState {
                 }
             });
 
+        let initial_toast = if let Some(ref warn) = keep_list_warning {
+            format!(
+                "WARNING: keep_list.json unreadable/corrupt — cleanup blocked ({})",
+                warn
+            )
+        } else {
+            "Ready — Space toggle, a select SafeStale, d dry-run SHA-256, Enter clean".to_string()
+        };
+
         let mut state = Self {
             scan_opts,
             data_dir,
@@ -119,9 +131,8 @@ impl TuiState {
             search_query: String::new(),
             search_active: false,
             modal: ActiveModal::None,
-            status_toast:
-                "Ready — Space toggle, a select SafeStale, d dry-run SHA-256, Enter clean"
-                    .to_string(),
+            keep_list_warning,
+            status_toast: initial_toast,
             should_quit: false,
         };
         state.select_first_if_needed();
@@ -292,6 +303,12 @@ impl TuiState {
     }
 
     pub fn build_current_plan(&self) -> Result<CleanupPlan, String> {
+        if let Some(ref warn) = self.keep_list_warning {
+            return Err(format!(
+                "Refusing cleanup while keep_list.json is unreadable or corrupt: {}",
+                warn
+            ));
+        }
         let chosen: Vec<CandidateItem> = self
             .report
             .items
@@ -313,6 +330,7 @@ impl TuiState {
 
     pub fn rescan(&mut self) {
         let keep_list = load_keep_list(Some(&self.data_dir));
+        self.keep_list_warning = keep_list.warning;
         self.scan_opts.pinned_keep_paths = keep_list.entries.into_iter().map(|e| e.path).collect();
         self.report = scan(&self.scan_opts);
         let selectable_ids: HashSet<String> = self
@@ -330,12 +348,19 @@ impl TuiState {
             self.drive_info = query_drive_space(root);
         }
         self.select_first_if_needed();
-        self.status_toast = format!(
-            "Rescanned {} item(s) in {} ms ({} safe reclaimable).",
-            self.report.items.len(),
-            self.report.duration_ms,
-            format_bytes(self.report.safe_stale_reclaimable_bytes)
-        );
+        if let Some(ref warn) = self.keep_list_warning {
+            self.status_toast = format!(
+                "WARNING: keep_list.json unreadable/corrupt — cleanup blocked ({})",
+                warn
+            );
+        } else {
+            self.status_toast = format!(
+                "Rescanned {} item(s) in {} ms ({} safe reclaimable).",
+                self.report.items.len(),
+                self.report.duration_ms,
+                format_bytes(self.report.safe_stale_reclaimable_bytes)
+            );
+        }
     }
 
     pub fn tab_counts(&self) -> [usize; 4] {
@@ -471,7 +496,7 @@ fn handle_key_event(state: &mut TuiState, key: KeyEvent) {
                     let progress_noop: Option<&fn(usize, usize, &Path)> = None;
                     match execute_cleanup_plan(
                         &plan,
-                        state.mode,
+                        plan.mode_hint,
                         !allow_review,
                         Some(&state.data_dir),
                         progress_noop,
@@ -593,7 +618,7 @@ pub fn render_tui_frame(f: &mut Frame, state: &mut TuiState) {
 
     match state.modal.clone() {
         ActiveModal::DryRunPreview(plan) => render_dryrun_modal(f, &plan, area),
-        ActiveModal::ConfirmClean(plan) => render_confirm_modal(f, &plan, state.mode, area),
+        ActiveModal::ConfirmClean(plan) => render_confirm_modal(f, &plan, plan.mode_hint, area),
         ActiveModal::None => {}
     }
 }
@@ -988,7 +1013,17 @@ fn render_footer(f: &mut Frame, state: &TuiState, area: Rect) {
     let inner_width = area.width.saturating_sub(2) as usize;
     let status_prefix = " ● ";
     let max_toast_chars = inner_width.saturating_sub(status_prefix.chars().count() + 1);
-    let toast_text = truncate_chars(&state.status_toast, max_toast_chars);
+    let raw_status = if let Some(ref warn) = state.keep_list_warning {
+        format!("KEEP-LIST ERROR (cleanup blocked): {}", warn)
+    } else {
+        state.status_toast.clone()
+    };
+    let toast_text = truncate_chars(&raw_status, max_toast_chars);
+    let (dot_color, text_color, border_color) = if state.keep_list_warning.is_some() {
+        (ACCENT_CRIMSON, ACCENT_CRIMSON, ACCENT_CRIMSON)
+    } else {
+        (ACCENT_EMERALD, TEXT_PRIMARY, BORDER_SUBTLE)
+    };
 
     let key_style = Style::default()
         .fg(ACCENT_EMERALD_BRIGHT)
@@ -1020,15 +1055,15 @@ fn render_footer(f: &mut Frame, state: &TuiState, area: Rect) {
 
     let lines = vec![
         Line::from(vec![
-            Span::styled(status_prefix, Style::default().fg(ACCENT_EMERALD)),
-            Span::styled(toast_text, Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(status_prefix, Style::default().fg(dot_color)),
+            Span::styled(toast_text, Style::default().fg(text_color)),
         ]),
         Line::from(hint_spans),
     ];
     let footer = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(BORDER_SUBTLE))
+            .border_style(Style::default().fg(border_color))
             .style(Style::default().bg(BG_CARD)),
     );
     f.render_widget(footer, area);

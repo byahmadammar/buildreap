@@ -1,8 +1,7 @@
 use buildreap_core::{scan, ArtifactCategory, SafetyClass, ScanOptions};
 use buildreap_engine::{
-    add_keep_path, build_dry_run_plan, compute_plan_sha256, compute_plan_sha256_for_mode,
-    execute_cleanup_plan, load_keep_list, validate_path_not_blocked, CleanupMode, CleanupPlan,
-    EngineError,
+    add_keep_path, build_dry_run_plan, compute_plan_sha256_for_plan, execute_cleanup_plan,
+    load_keep_list, validate_path_not_blocked, CleanupMode, CleanupPlan, EngineError,
 };
 use buildreap_mcp::handle_mcp_jsonrpc_message;
 use serde_json::{json, Value};
@@ -11,6 +10,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::tempdir;
+
+#[cfg(windows)]
+fn fresh_rfc3339_utc() -> String {
+    build_dry_run_plan(&[], CleanupMode::RecycleBin, false)
+        .expect("empty plan timestamp")
+        .created_at_utc
+}
 
 // ---------------------------------------------------------------------------
 // Self-contained pure-Rust SHA-256 (FIPS 180-4) so no extra Cargo dep needed.
@@ -867,7 +873,32 @@ fn mcp_jsonrpc_roundtrip_and_adversarial_rejection() {
     .unwrap();
     assert_ne!(scan_resp["result"]["isError"], Value::Bool(true));
 
-    // preview_cleanup_plan (only SafeStale included by default)
+    // preview_cleanup_plan MUST reject fast_purge over MCP (BR-C2)
+    let mcp_fast_reject: Value = serde_json::from_str(
+        &handle_mcp_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 50,
+                "method": "tools/call",
+                "params": {
+                    "name": "preview_cleanup_plan",
+                    "arguments": {
+                        "paths": [ws.to_string_lossy()],
+                        "older_than": "14d",
+                        "include_ai_caches": false,
+                        "mode": "fast_purge"
+                    }
+                }
+            })
+            .to_string(),
+            Some(&data),
+        )
+        .expect("fast_purge reject response"),
+    )
+    .unwrap();
+    assert_eq!(mcp_fast_reject["result"]["isError"], Value::Bool(true));
+
+    // preview_cleanup_plan (only SafeStale included, recycle_bin mode only)
     let preview_resp: Value = serde_json::from_str(
         &handle_mcp_jsonrpc_message(
             &json!({
@@ -880,7 +911,7 @@ fn mcp_jsonrpc_roundtrip_and_adversarial_rejection() {
                         "paths": [ws.to_string_lossy()],
                         "older_than": "14d",
                         "include_ai_caches": false,
-                        "mode": "fast_purge"
+                        "mode": "recycle_bin"
                     }
                 }
             })
@@ -906,6 +937,34 @@ fn mcp_jsonrpc_roundtrip_and_adversarial_rejection() {
         .to_string();
     assert_eq!(plan_sha.len(), 64);
 
+    // Reject mode override on reclaim_approved_plan (BR-C2)
+    let mode_override_resp: Value = serde_json::from_str(
+        &handle_mcp_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 60,
+                "method": "tools/call",
+                "params": {
+                    "name": "reclaim_approved_plan",
+                    "arguments": {
+                        "plan": plan_val,
+                        "plan_sha256": plan_sha,
+                        "mode": "fast_purge"
+                    }
+                }
+            })
+            .to_string(),
+            Some(&data),
+        )
+        .expect("mode override response"),
+    )
+    .unwrap();
+    assert_eq!(mode_override_resp["result"]["isError"], Value::Bool(true));
+    assert!(
+        target.exists(),
+        "target must survive mode override rejection"
+    );
+
     // Reject bad plan_sha256
     let bad_hash_resp: Value = serde_json::from_str(
         &handle_mcp_jsonrpc_message(
@@ -917,8 +976,7 @@ fn mcp_jsonrpc_roundtrip_and_adversarial_rejection() {
                     "name": "reclaim_approved_plan",
                     "arguments": {
                         "plan": plan_val,
-                        "plan_sha256": flip_one_hex_char(&plan_sha),
-                        "mode": "fast_purge"
+                        "plan_sha256": flip_one_hex_char(&plan_sha)
                     }
                 }
             })
@@ -938,10 +996,11 @@ fn mcp_jsonrpc_roundtrip_and_adversarial_rejection() {
     fake_entry.project_root = Some(venv_proj.clone());
     fake_entry.safety = SafetyClass::ReviewFirst;
     review_plan.entries.push(fake_entry);
-    let review_sha = compute_plan_sha256_for_mode(
+    let review_sha = compute_plan_sha256_for_plan(
         &review_plan.entries,
         review_plan.schema_version,
         review_plan.mode_hint,
+        &review_plan.created_at_utc,
     );
     review_plan.plan_sha256 = review_sha.clone();
     let review_reject: Value = serde_json::from_str(
@@ -954,8 +1013,7 @@ fn mcp_jsonrpc_roundtrip_and_adversarial_rejection() {
                     "name": "reclaim_approved_plan",
                     "arguments": {
                         "plan": review_plan,
-                        "plan_sha256": review_sha,
-                        "mode": "fast_purge"
+                        "plan_sha256": review_sha
                     }
                 }
             })
@@ -971,10 +1029,11 @@ fn mcp_jsonrpc_roundtrip_and_adversarial_rejection() {
     // Reject blocked path (even when validly re-signed!)
     let mut blocked_plan: CleanupPlan = serde_json::from_value(plan_val.clone()).unwrap();
     blocked_plan.entries[0].path = PathBuf::from(r"C:\Windows");
-    let blocked_sha = compute_plan_sha256_for_mode(
+    let blocked_sha = compute_plan_sha256_for_plan(
         &blocked_plan.entries,
         blocked_plan.schema_version,
         blocked_plan.mode_hint,
+        &blocked_plan.created_at_utc,
     );
     blocked_plan.plan_sha256 = blocked_sha.clone();
     let blocked_reject: Value = serde_json::from_str(
@@ -987,8 +1046,7 @@ fn mcp_jsonrpc_roundtrip_and_adversarial_rejection() {
                     "name": "reclaim_approved_plan",
                     "arguments": {
                         "plan": blocked_plan,
-                        "plan_sha256": blocked_sha,
-                        "mode": "fast_purge"
+                        "plan_sha256": blocked_sha
                     }
                 }
             })
@@ -1000,36 +1058,44 @@ fn mcp_jsonrpc_roundtrip_and_adversarial_rejection() {
     .unwrap();
     assert_eq!(blocked_reject["result"]["isError"], Value::Bool(true));
 
-    // Valid reclaim_approved_plan succeeds and removes stale target only
-    let ok_resp: Value = serde_json::from_str(
-        &handle_mcp_jsonrpc_message(
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 9,
-                "method": "tools/call",
-                "params": {
-                    "name": "reclaim_approved_plan",
-                    "arguments": {
-                        "plan": plan_val,
-                        "plan_sha256": plan_sha,
-                        "mode": "fast_purge"
+    #[cfg(windows)]
+    {
+        // Valid reclaim_approved_plan (recycle_bin only, server-issued) succeeds and removes stale target only
+        let ok_resp: Value = serde_json::from_str(
+            &handle_mcp_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "reclaim_approved_plan",
+                        "arguments": {
+                            "plan": plan_val,
+                            "plan_sha256": plan_sha
+                        }
                     }
-                }
-            })
-            .to_string(),
-            Some(&data),
+                })
+                .to_string(),
+                Some(&data),
+            )
+            .expect("valid reclaim response"),
         )
-        .expect("valid reclaim response"),
-    )
-    .unwrap();
-    assert_ne!(
-        ok_resp["result"]["isError"],
-        Value::Bool(true),
-        "valid reclaim failed: {}",
-        ok_resp
-    );
-    assert!(!target.exists(), "stale target should be reclaimed");
-    assert!(venv_dir.exists(), "ReviewFirst .venv must remain untouched");
+        .unwrap();
+        assert_ne!(
+            ok_resp["result"]["isError"],
+            Value::Bool(true),
+            "valid reclaim failed: {}",
+            ok_resp
+        );
+        assert!(!target.exists(), "stale target should be reclaimed");
+        assert!(venv_dir.exists(), "ReviewFirst .venv must remain untouched");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = plan_val;
+        assert!(target.exists());
+        assert!(venv_dir.exists());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,14 +1268,16 @@ fn ancestor_junction_into_pinned_or_blocked_paths_rejected() {
         is_reparse_point: is_rep,
         rebuild_command: "cargo build".to_string(),
     };
-    let forged_sha = compute_plan_sha256_for_mode(
+    let forged_created = fresh_rfc3339_utc();
+    let forged_sha = compute_plan_sha256_for_plan(
         std::slice::from_ref(&forged_entry),
         1,
         CleanupMode::FastPurge,
+        &forged_created,
     );
     let forged_plan = CleanupPlan {
         schema_version: 1,
-        created_at_utc: "2026-12-25T00:00:00Z".to_string(),
+        created_at_utc: forged_created,
         mode_hint: CleanupMode::FastPurge,
         total_expected_reclaimable_bytes: 1024,
         entries: vec![forged_entry],
@@ -1289,14 +1357,16 @@ fn reparse_root_target_refused_by_planner_and_executor() {
         is_reparse_point: false,
         rebuild_command: "cargo build".to_string(),
     };
-    let sha = compute_plan_sha256_for_mode(
+    let created = fresh_rfc3339_utc();
+    let sha = compute_plan_sha256_for_plan(
         std::slice::from_ref(&forged_entry),
         1,
         CleanupMode::FastPurge,
+        &created,
     );
     let forged_plan = CleanupPlan {
         schema_version: 1,
-        created_at_utc: "2026-12-25T00:00:00Z".to_string(),
+        created_at_utc: created,
         mode_hint: CleanupMode::FastPurge,
         total_expected_reclaimable_bytes: 0,
         entries: vec![forged_entry],
@@ -1870,8 +1940,7 @@ fn corrupt_or_locked_keep_list_fails_closed_and_protects_pinned_targets() {
                     "name": "reclaim_approved_plan",
                     "arguments": {
                         "plan": plan,
-                        "plan_sha256": plan.plan_sha256,
-                        "mode": "fast_purge"
+                        "plan_sha256": plan.plan_sha256
                     }
                 }
             })
@@ -2059,11 +2128,16 @@ fn git_repo_with_gguf_and_forged_git_root_plan_never_wipes_repository() {
         is_reparse_point: is_rep,
         rebuild_command: "none".to_string(),
     };
-    let sha =
-        compute_plan_sha256_for_mode(std::slice::from_ref(&forged), 1, CleanupMode::FastPurge);
+    let created = fresh_rfc3339_utc();
+    let sha = compute_plan_sha256_for_plan(
+        std::slice::from_ref(&forged),
+        1,
+        CleanupMode::FastPurge,
+        &created,
+    );
     let forged_plan = CleanupPlan {
         schema_version: 1,
-        created_at_utc: "2026-12-25T00:00:00Z".to_string(),
+        created_at_utc: created,
         mode_hint: CleanupMode::FastPurge,
         total_expected_reclaimable_bytes: 4096,
         entries: vec![forged],
@@ -2145,14 +2219,16 @@ fn fail_open_anchor_missing_toctou_identity_i128_overflow_and_dry_run_parity() {
         is_reparse_point: false,
         rebuild_command: "cargo build".to_string(),
     };
-    let overflow_sha = compute_plan_sha256_for_mode(
+    let overflow_created = fresh_rfc3339_utc();
+    let overflow_sha = compute_plan_sha256_for_plan(
         std::slice::from_ref(&overflow_entry),
         1,
         CleanupMode::FastPurge,
+        &overflow_created,
     );
     let overflow_plan = CleanupPlan {
         schema_version: 1,
-        created_at_utc: "2026-12-25T00:00:00Z".to_string(),
+        created_at_utc: overflow_created,
         mode_hint: CleanupMode::FastPurge,
         total_expected_reclaimable_bytes: 1024,
         entries: vec![overflow_entry],
@@ -2186,14 +2262,16 @@ fn fail_open_anchor_missing_toctou_identity_i128_overflow_and_dry_run_parity() {
         is_reparse_point: false,
         rebuild_command: "cargo build".to_string(),
     };
-    let null_sha = compute_plan_sha256_for_mode(
+    let null_created = fresh_rfc3339_utc();
+    let null_sha = compute_plan_sha256_for_plan(
         std::slice::from_ref(&null_id_entry),
         1,
         CleanupMode::FastPurge,
+        &null_created,
     );
     let null_plan = CleanupPlan {
         schema_version: 1,
-        created_at_utc: "2026-12-25T00:00:00Z".to_string(),
+        created_at_utc: null_created,
         mode_hint: CleanupMode::FastPurge,
         total_expected_reclaimable_bytes: 1024,
         entries: vec![null_id_entry],
@@ -2520,10 +2598,16 @@ fn recycle_bin_rejects_unc_and_long_paths_without_mutating_nested_stubs() {
         is_reparse_point: false,
         rebuild_command: "cargo build".to_string(),
     };
-    let unc_sha = compute_plan_sha256(std::slice::from_ref(&unc_entry), 1);
+    let unc_created = fresh_rfc3339_utc();
+    let unc_sha = compute_plan_sha256_for_plan(
+        std::slice::from_ref(&unc_entry),
+        1,
+        CleanupMode::RecycleBin,
+        &unc_created,
+    );
     let unc_plan = CleanupPlan {
         schema_version: 1,
-        created_at_utc: "2026-12-25T00:00:00Z".to_string(),
+        created_at_utc: unc_created,
         mode_hint: CleanupMode::RecycleBin,
         total_expected_reclaimable_bytes: 1024,
         entries: vec![unc_entry],

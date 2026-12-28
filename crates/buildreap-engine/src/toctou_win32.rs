@@ -1,27 +1,131 @@
-use crate::blocklist::{
-    is_unc_path, normalize_for_comparison, normalize_windows_display_path,
-    validate_path_not_blocked, volume_root_for,
-};
+use crate::blocklist::validate_path_not_blocked;
 use crate::{EngineError, PlanEntry};
 use std::path::{Path, PathBuf};
 
 /// Maximum allowed modification timestamp drift (1 ms) between plan creation and execution.
 const MAX_MTIME_DRIFT_NANOS: u128 = 1_000_000;
 
+/// Windows Shell / `CreateDirectoryW` directory path ceiling in UTF-16 `WCHAR` code units.
+#[cfg(any(windows, test))]
+pub(crate) const RECYCLE_BIN_ROOT_MAX_UTF16: usize = 248;
+/// Windows `MAX_PATH - 1` file path ceiling in UTF-16 `WCHAR` code units.
+#[cfg(windows)]
+pub(crate) const RECYCLE_BIN_FILE_MAX_UTF16: usize = 259;
+/// Maximum relative UTF-16 length inside a recycled tree so `X:\$Recycle.Bin\<SID>\$RXXXXXX\<rel>`
+/// (~76 `WCHAR` prefix) never hits legacy `MAX_PATH` truncation mid-move.
+#[cfg(windows)]
+pub(crate) const RECYCLE_BIN_REL_BUDGET_UTF16: usize = 182;
+
+/// Outcome of a `fast_purge_entry` invocation, preserving exact removed file/stub/byte counts
+/// even when an I/O or lock failure occurs partway through a directory tree.
+#[derive(Debug)]
+pub struct PurgeOutcome {
+    pub files_removed: u64,
+    pub stubs_unlinked: u64,
+    pub bytes_removed: u64,
+    pub error: Option<EngineError>,
+}
+
+impl PurgeOutcome {
+    pub fn ok(files_removed: u64, stubs_unlinked: u64, bytes_removed: u64) -> Self {
+        Self {
+            files_removed,
+            stubs_unlinked,
+            bytes_removed,
+            error: None,
+        }
+    }
+
+    pub fn err(error: EngineError) -> Self {
+        Self {
+            files_removed: 0,
+            stubs_unlinked: 0,
+            bytes_removed: 0,
+            error: Some(error),
+        }
+    }
+}
+
+/// Count UTF-16 code units (`WCHAR`s), avoiding false rejection of multi-byte UTF-8 paths
+/// (such as Arabic characters, which occupy 2 UTF-8 bytes per single UTF-16 code unit).
+#[cfg(any(windows, test))]
+pub(crate) fn path_utf16_code_units(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Snapshot of a volume's Windows Recycle Bin policy and remaining headroom.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RecycleBinVolumePolicy {
+    pub is_fixed_drive: bool,
+    pub no_recycle_files_policy: bool,
+    pub nuke_on_delete: bool,
+    pub max_capacity_bytes: u64,
+    pub current_used_bytes: u64,
+    pub free_disk_bytes: u64,
+}
+
+/// Fail-closed evaluator preventing `SHFileOperationW(FOF_ALLOWUNDO | FOF_NOCONFIRMATION)`
+/// from silently permanently nuking targets when Recycle Bin is disabled, on a non-fixed
+/// volume, or when `target_bytes` exceeds safe remaining Recycle Bin headroom.
+#[cfg(any(windows, test))]
+pub(crate) fn evaluate_recycle_bin_safety(
+    target_bytes: u64,
+    policy: &RecycleBinVolumePolicy,
+) -> Result<(), String> {
+    if !policy.is_fixed_drive {
+        return Err(
+            "RecycleBin mode requires a local fixed drive; Windows Shell permanently deletes on removable, mapped-network, or RAM volumes (retry with FastPurge / --purge explicitly)"
+                .to_string(),
+        );
+    }
+    if policy.no_recycle_files_policy || policy.nuke_on_delete {
+        return Err(
+            "Windows Recycle Bin is disabled on this volume (NukeOnDelete / NoRecycleFiles active); refusing silent permanent deletion"
+                .to_string(),
+        );
+    }
+    if policy.max_capacity_bytes == 0 {
+        return Err(
+            "Windows Recycle Bin maximum capacity is 0 bytes on this volume; refusing silent permanent deletion"
+                .to_string(),
+        );
+    }
+    // Reserve 10% headroom for `$I`/`$R` recycle metadata and cluster slack.
+    let safe_capacity = (policy.max_capacity_bytes / 10)
+        .saturating_mul(9)
+        .max(policy.max_capacity_bytes.min(64 * 1024));
+    let remaining_headroom = safe_capacity.saturating_sub(policy.current_used_bytes);
+    if target_bytes > remaining_headroom {
+        return Err(format!(
+            "target size ({} bytes) exceeds safe Windows Recycle Bin headroom ({} bytes remaining of {} bytes max capacity; {} bytes currently in Recycle Bin) and would risk silent permanent deletion; empty Recycle Bin or retry with FastPurge / --purge explicitly",
+            target_bytes,
+            remaining_headroom,
+            policy.max_capacity_bytes,
+            policy.current_used_bytes
+        ));
+    }
+    if policy.free_disk_bytes > 0 && target_bytes > policy.free_disk_bytes {
+        return Err(format!(
+            "target size ({} bytes) exceeds available volume free space ({} bytes) required for Recycle Bin staging",
+            target_bytes, policy.free_disk_bytes
+        ));
+    }
+    Ok(())
+}
+
 /// Platform-aware reparse-point check (catches BOTH symlinks AND NTFS junctions on Windows).
 pub(crate) fn meta_is_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(windows))]
     {
-        false
+        meta.file_type().is_symlink()
     }
 }
 
@@ -29,6 +133,7 @@ pub(crate) fn meta_is_reparse(meta: &std::fs::Metadata) -> bool {
 /// `/` to `\` if already `\\?\`-prefixed, so `std::fs` calls succeed reliably beyond `MAX_PATH`.
 #[cfg(windows)]
 fn win_fs_path(path: &Path) -> PathBuf {
+    use crate::blocklist::normalize_windows_display_path;
     let raw = path.to_string_lossy();
     if raw.starts_with(r"\\?\") {
         return PathBuf::from(raw.replace('/', "\\"));
@@ -78,6 +183,7 @@ pub(crate) fn dir_contains_git_root(dir: &Path) -> bool {
 pub fn query_free_space(path: &Path) -> Option<u64> {
     #[cfg(windows)]
     {
+        use crate::blocklist::volume_root_for;
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
@@ -203,11 +309,18 @@ fn extract_anchor_tokens(proof: &str) -> Vec<(String, bool)> {
 }
 
 /// Verify that the sibling anchor proof recorded at dry-run time still exists inside
-/// `entry.project_root` and has not been swapped to a directory or reparse point escape.
-/// Fails closed if `project_root` is set but `anchor_proof` yields no verifiable anchor token.
+/// `entry.project_root` (or, when `project_root` is `None`, that `entry.path` still strictly
+/// satisfies the non-project `GlobalPackageCache` / `AiModelCache` rule `entry.rule_id` on disk).
 pub fn verify_anchor_still_present(entry: &PlanEntry) -> Result<(), EngineError> {
     let Some(ref project_root) = entry.project_root else {
-        return Ok(());
+        return buildreap_core::verify_non_project_rule_target(&entry.path, &entry.rule_id)
+            .map_err(|reason| EngineError::ToctouMismatch {
+                path: entry.path.clone(),
+                detail: format!(
+                    "non-project target rule verification failed for '{}': {}",
+                    entry.rule_id, reason
+                ),
+            });
     };
 
     let (_, _, proj_is_reparse) =
@@ -427,6 +540,9 @@ fn verify_root_identity_matches(entry: &PlanEntry) -> Result<(i128, Option<FileI
 #[cfg(windows)]
 mod win {
     use super::*;
+    use crate::blocklist::{
+        is_unc_path, normalize_for_comparison, normalize_windows_display_path, volume_root_for,
+    };
     use rayon::prelude::*;
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -434,27 +550,45 @@ mod win {
     use std::ptr;
     use std::sync::atomic::{AtomicU64, Ordering};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES, FILETIME, HANDLE,
-        INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_NO_MORE_FILES, ERROR_SUCCESS,
+        FILETIME, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FileBasicInfo, FileDispositionInfo, FindClose, FindFirstFileW, FindNextFileW,
-        GetFileInformationByHandle, GetFinalPathNameByHandleW, SetFileInformationByHandle,
-        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-        FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
-        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, WIN32_FIND_DATAW,
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+        GetVolumeNameForVolumeMountPointW, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+        WIN32_FIND_DATAW,
+    };
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ, REG_DWORD, REG_VALUE_TYPE,
     };
     use windows_sys::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
-        SHFILEOPSTRUCTW,
+        SHFileOperationW, SHQueryRecycleBinW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+        FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW, SHQUERYRBINFO,
     };
 
     const WINDOWS_TO_UNIX_EPOCH_100NS: i128 = 116_444_736_000_000_000;
     const FILE_NAME_NORMALIZED: u32 = 0x0;
     const ERROR_FILE_NOT_FOUND: u32 = 2;
     const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const WIN32_DRIVE_FIXED: u32 = 3;
+
+    struct RegKeyGuard(HKEY);
+
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    RegCloseKey(self.0);
+                }
+            }
+        }
+    }
 
     struct HandleGuard(HANDLE);
 
@@ -786,9 +920,9 @@ mod win {
     }
 
     /// Open a child file or reparse stub without following reparse points and unlink ONLY
-    /// that exact handle. Returns `Ok(true)` if a reparse stub was unlinked, `Ok(false)` if
-    /// a regular file was deleted. Refuses to delete a non-reparse directory here.
-    fn dispose_child_file_or_stub(path: &Path) -> Result<bool, EngineError> {
+    /// that exact handle. Returns `Ok((true, 0))` if a reparse stub was unlinked, or
+    /// `Ok((false, reclaimed_bytes))` if a regular file was deleted.
+    fn dispose_child_file_or_stub(path: &Path) -> Result<(bool, u64), EngineError> {
         let guard =
             open_pinned_no_follow(path, DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)?;
         let info = get_file_info(guard.0, path)?;
@@ -800,8 +934,13 @@ mod win {
                 detail: "expected file or reparse stub, found non-reparse directory".to_string(),
             });
         }
+        let reclaimed_bytes = if is_reparse || info.nNumberOfLinks > 1 {
+            0
+        } else {
+            ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64)
+        };
         dispose_open_handle(guard.0, info.dwFileAttributes, path)?;
-        Ok(is_reparse)
+        Ok((is_reparse, reclaimed_bytes))
     }
 
     /// Capture `(mtime_nanos, Some((vol_serial, index_high, index_low)), is_reparse_point)`
@@ -1106,6 +1245,18 @@ mod win {
                 ),
             });
         }
+        if entry.project_root.is_none() {
+            buildreap_core::verify_non_project_rule_target(&canonical_root, &entry.rule_id)
+                .map_err(|reason| EngineError::ToctouMismatch {
+                    path: entry.path.clone(),
+                    detail: format!(
+                        "canonical non-project target '{}' failed rule '{}': {}",
+                        canonical_root.display(),
+                        entry.rule_id,
+                        reason
+                    ),
+                })?;
+        }
         Ok((root_handle, info, canonical_root))
     }
 
@@ -1250,25 +1401,45 @@ mod win {
     /// 3. Every file, reparse stub, and emptied directory (including the root itself) is
     ///    deleted via handle-bound `SetFileInformationByHandle(FileDispositionInfo)` on its
     ///    verified handle!
-    pub fn fast_purge_entry(entry: &PlanEntry) -> Result<(u64, u64), EngineError> {
-        validate_path_not_blocked(&entry.path)?;
-        verify_ancestor_chain_no_escape(&entry.path, entry.project_root.as_deref())?;
-        verify_anchor_still_present(entry)?;
+    pub fn fast_purge_entry(entry: &PlanEntry) -> PurgeOutcome {
+        if let Err(e) = validate_path_not_blocked(&entry.path) {
+            return PurgeOutcome::err(e);
+        }
+        if let Err(e) = verify_ancestor_chain_no_escape(&entry.path, entry.project_root.as_deref())
+        {
+            return PurgeOutcome::err(e);
+        }
+        if let Err(e) = verify_anchor_still_present(entry) {
+            return PurgeOutcome::err(e);
+        }
 
-        let (root_handle, root_info, canonical_root) = open_and_verify_pinned_root(
+        let (root_handle, root_info, canonical_root) = match open_and_verify_pinned_root(
             entry,
             DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(e) => return PurgeOutcome::err(e),
+        };
 
         let root_is_dir = (root_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         if !root_is_dir {
-            dispose_open_handle(root_handle.0, root_info.dwFileAttributes, &canonical_root)?;
+            let file_bytes = if root_info.nNumberOfLinks > 1 {
+                0
+            } else {
+                ((root_info.nFileSizeHigh as u64) << 32) | (root_info.nFileSizeLow as u64)
+            };
+            if let Err(e) =
+                dispose_open_handle(root_handle.0, root_info.dwFileAttributes, &canonical_root)
+            {
+                return PurgeOutcome::err(e);
+            }
             drop(root_handle);
-            return Ok((1, 0));
+            return PurgeOutcome::ok(1, 0, file_bytes);
         }
 
         let files_removed = AtomicU64::new(0);
         let stubs_unlinked = AtomicU64::new(0);
+        let bytes_removed = AtomicU64::new(0);
         let mut first_error: Option<EngineError> = None;
 
         let mut stack = vec![PurgeFrame {
@@ -1358,27 +1529,39 @@ mod win {
 
                 // Delete all regular files in this pinned directory in parallel via handle-bound
                 // `SetFileInformationByHandle(FileDispositionInfo)` while `frame.handle` pins `dir_path`.
-                if !level_files.is_empty() {
-                    let err_opt: Option<EngineError> =
-                        level_files.par_iter().find_map_any(|file_path| {
-                            match dispose_child_file_or_stub(file_path) {
-                                Ok(true) => {
-                                    stubs_unlinked.fetch_add(1, Ordering::Relaxed);
-                                    None
-                                }
-                                Ok(false) => {
-                                    files_removed.fetch_add(1, Ordering::Relaxed);
-                                    None
-                                }
-                                Err(e) => Some(e),
+                // Use reduce instead of short-circuiting so we track exact counts of files removed
+                // on partial failures.
+                if !level_files.is_empty() && first_error.is_none() {
+                    let err_opt: Option<EngineError> = level_files
+                        .par_iter()
+                        .map(|file_path| match dispose_child_file_or_stub(file_path) {
+                            Ok((true, _)) => {
+                                stubs_unlinked.fetch_add(1, Ordering::Relaxed);
+                                None
                             }
-                        });
+                            Ok((false, b)) => {
+                                files_removed.fetch_add(1, Ordering::Relaxed);
+                                bytes_removed.fetch_add(b, Ordering::Relaxed);
+                                None
+                            }
+                            Err(e) => Some(e),
+                        })
+                        .reduce(|| None, |acc, cur| acc.or(cur));
                     if first_error.is_none() {
                         first_error = err_opt;
                     }
                 }
 
-                frame.pending_subdirs = subdirs;
+                if first_error.is_none() {
+                    frame.pending_subdirs = subdirs;
+                }
+            }
+
+            if first_error.is_some() {
+                // Stop descending once an error occurred so we do not keep destroying more subdirs;
+                // drop remaining pinned handles cleanly and report exact partial removal counts.
+                stack.clear();
+                break;
             }
 
             if let Some(sub) = frame.pending_subdirs.pop() {
@@ -1412,6 +1595,12 @@ mod win {
                                 }
                             } else if !sub_is_dir {
                                 // Swapped from dir to regular file -> unlink the file via handle.
+                                let file_bytes = if sub_info.nNumberOfLinks > 1 {
+                                    0
+                                } else {
+                                    ((sub_info.nFileSizeHigh as u64) << 32)
+                                        | (sub_info.nFileSizeLow as u64)
+                                };
                                 match dispose_open_handle(
                                     sub_handle.0,
                                     sub_info.dwFileAttributes,
@@ -1419,6 +1608,7 @@ mod win {
                                 ) {
                                     Ok(()) => {
                                         files_removed.fetch_add(1, Ordering::Relaxed);
+                                        bytes_removed.fetch_add(file_bytes, Ordering::Relaxed);
                                     }
                                     Err(e) => {
                                         if first_error.is_none() {
@@ -1451,11 +1641,23 @@ mod win {
                 }
             } else if let Some(done) = stack.pop() {
                 if done.is_root {
-                    if let Some(err) = first_error {
-                        return Err(err);
+                    if let Some(err) = first_error.take() {
+                        return PurgeOutcome {
+                            files_removed: files_removed.load(Ordering::Relaxed),
+                            stubs_unlinked: stubs_unlinked.load(Ordering::Relaxed),
+                            bytes_removed: bytes_removed.load(Ordering::Relaxed),
+                            error: Some(err),
+                        };
                     }
                     // Final handle-bound deletion of the exact pinned root MFT entry!
-                    dispose_open_handle(done.handle.0, done.attrs, &done.path)?;
+                    if let Err(e) = dispose_open_handle(done.handle.0, done.attrs, &done.path) {
+                        return PurgeOutcome {
+                            files_removed: files_removed.load(Ordering::Relaxed),
+                            stubs_unlinked: stubs_unlinked.load(Ordering::Relaxed),
+                            bytes_removed: bytes_removed.load(Ordering::Relaxed),
+                            error: Some(e),
+                        };
+                    }
                     drop(done.handle);
                 } else if let Err(e) = dispose_open_handle(done.handle.0, done.attrs, &done.path) {
                     if first_error.is_none() {
@@ -1465,19 +1667,284 @@ mod win {
             }
         }
 
-        if let Some(err) = first_error {
-            return Err(err);
+        PurgeOutcome {
+            files_removed: files_removed.load(Ordering::Relaxed),
+            stubs_unlinked: stubs_unlinked.load(Ordering::Relaxed),
+            bytes_removed: bytes_removed.load(Ordering::Relaxed),
+            error: first_error,
+        }
+    }
+
+    fn read_reg_dword(root_key: HKEY, subkey: &str, value_name: &str) -> Result<Option<u32>, u32> {
+        let subkey_wide: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut hkey: HKEY = ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(root_key, subkey_wide.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        if rc != ERROR_SUCCESS {
+            return Err(rc);
+        }
+        let _key_guard = RegKeyGuard(hkey);
+
+        let val_wide: Vec<u16> = value_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut val_type: REG_VALUE_TYPE = 0;
+        let mut data: u32 = 0;
+        let mut data_len: u32 = std::mem::size_of::<u32>() as u32;
+        let rc2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_wide.as_ptr(),
+                ptr::null(),
+                &mut val_type,
+                (&mut data as *mut u32).cast::<u8>(),
+                &mut data_len,
+            )
+        };
+        if rc2 == ERROR_FILE_NOT_FOUND || rc2 == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        if rc2 != ERROR_SUCCESS {
+            return Err(rc2);
+        }
+        if val_type != REG_DWORD || data_len != std::mem::size_of::<u32>() as u32 {
+            return Ok(None);
+        }
+        Ok(Some(data))
+    }
+
+    fn windows_default_recycle_capacity_bytes(total_disk_bytes: u64) -> u64 {
+        // Conservative Windows Explorer default formula: 10% of the first 40 GiB + 5% above,
+        // capped at 4 GiB when no explicit BitBucket\Volume MaxCapacity value is configured.
+        const FORTY_GIB: u64 = 40 * 1024 * 1024 * 1024;
+        const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+        let cap = if total_disk_bytes <= FORTY_GIB {
+            total_disk_bytes / 10
+        } else {
+            (FORTY_GIB / 10).saturating_add((total_disk_bytes - FORTY_GIB) / 20)
+        };
+        cap.min(FOUR_GIB)
+    }
+
+    fn query_recycle_bin_volume_policy(
+        volume_root: &Path,
+    ) -> Result<RecycleBinVolumePolicy, String> {
+        let root_str = {
+            let mut s = volume_root.to_string_lossy().replace('/', "\\");
+            if !s.ends_with('\\') {
+                s.push('\\');
+            }
+            s
+        };
+        let root_wide: Vec<u16> = root_str.encode_utf16().chain(std::iter::once(0)).collect();
+
+        let drive_type = unsafe { GetDriveTypeW(root_wide.as_ptr()) };
+        let is_fixed_drive = drive_type == WIN32_DRIVE_FIXED;
+
+        // Check Explorer NoRecycleFiles group policy (HKCU + HKLM).
+        let policy_key = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
+        let no_recycle_hkcu = read_reg_dword(HKEY_CURRENT_USER, policy_key, "NoRecycleFiles")
+            .unwrap_or(Some(1))
+            .unwrap_or(0)
+            != 0;
+        let no_recycle_hklm = read_reg_dword(HKEY_LOCAL_MACHINE, policy_key, "NoRecycleFiles")
+            .unwrap_or(Some(1))
+            .unwrap_or(0)
+            != 0;
+        let no_recycle_files_policy = no_recycle_hkcu || no_recycle_hklm;
+
+        // Query volume free + total bytes.
+        let mut free_available: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_free: u64 = 0;
+        let space_ok = unsafe {
+            GetDiskFreeSpaceExW(
+                root_wide.as_ptr(),
+                &mut free_available,
+                &mut total_bytes,
+                &mut total_free,
+            )
+        };
+        if space_ok == 0 {
+            return Err(format!(
+                "GetDiskFreeSpaceExW failed for '{}' while checking Recycle Bin capacity",
+                root_str
+            ));
         }
 
-        Ok((
-            files_removed.load(Ordering::Relaxed),
-            stubs_unlinked.load(Ordering::Relaxed),
-        ))
+        // Resolve volume GUID path `\\?\Volume{GUID}\` to read per-volume BitBucket settings.
+        let mut vol_name_buf = [0u16; 64];
+        let vol_ok = unsafe {
+            GetVolumeNameForVolumeMountPointW(
+                root_wide.as_ptr(),
+                vol_name_buf.as_mut_ptr(),
+                vol_name_buf.len() as u32,
+            )
+        };
+        let (nuke_on_delete, max_capacity_bytes) = if vol_ok != 0 {
+            let nul_pos = vol_name_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(vol_name_buf.len());
+            let vol_str = String::from_utf16_lossy(&vol_name_buf[..nul_pos]);
+            let guid_opt = vol_str.find('{').and_then(|start| {
+                vol_str[start..]
+                    .find('}')
+                    .map(|end| &vol_str[start..=start + end])
+            });
+            if let Some(guid) = guid_opt {
+                let bb_key = format!(
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{}",
+                    guid
+                );
+                let nuke = match read_reg_dword(HKEY_CURRENT_USER, &bb_key, "NukeOnDelete") {
+                    Ok(Some(v)) => v != 0,
+                    Ok(None) => false,
+                    Err(_) => true, // fail closed on registry read error
+                };
+                let max_cap = match read_reg_dword(HKEY_CURRENT_USER, &bb_key, "MaxCapacity") {
+                    Ok(Some(mb)) => (mb as u64).saturating_mul(1024 * 1024),
+                    Ok(None) => windows_default_recycle_capacity_bytes(total_bytes),
+                    Err(_) => 0, // fail closed on registry read error
+                };
+                (nuke, max_cap)
+            } else {
+                (true, 0)
+            }
+        } else {
+            (true, 0)
+        };
+
+        // Query current Recycle Bin usage on this volume via SHQueryRecycleBinW.
+        let mut rb_info = SHQUERYRBINFO {
+            cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+            i64Size: 0,
+            i64NumItems: 0,
+        };
+        let hr = unsafe { SHQueryRecycleBinW(root_wide.as_ptr(), &mut rb_info) };
+        if hr < 0 {
+            return Err(format!(
+                "SHQueryRecycleBinW failed for '{}' (HRESULT 0x{:08X}); refusing silent permanent deletion",
+                root_str, hr as u32
+            ));
+        }
+
+        Ok(RecycleBinVolumePolicy {
+            is_fixed_drive,
+            no_recycle_files_policy,
+            nuke_on_delete,
+            max_capacity_bytes,
+            current_used_bytes: rb_info.i64Size.max(0) as u64,
+            free_disk_bytes: free_available,
+        })
+    }
+
+    /// Pre-flight subtree walk (read-only, never following reparse points and never unlinking
+    /// stubs) verifying UTF-16 `MAX_PATH` limits across every child AND computing total live bytes
+    /// so Recycle Bin mode fails closed cleanly BEFORE mutating anything on disk.
+    fn inspect_subtree_before_recycle(
+        canonical_root: &Path,
+        display_root: &str,
+        root_is_dir: bool,
+        root_info: &BY_HANDLE_FILE_INFORMATION,
+    ) -> Result<u64, EngineError> {
+        let root_utf16 = path_utf16_code_units(display_root);
+        if root_is_dir {
+            if root_utf16 >= RECYCLE_BIN_ROOT_MAX_UTF16 {
+                return Err(EngineError::IoError(format!(
+                    "target '{}' exceeds Windows Recycle Bin MAX_PATH limit ({} UTF-16 code units >= {}); retry with FastPurge / --purge",
+                    display_root, root_utf16, RECYCLE_BIN_ROOT_MAX_UTF16
+                )));
+            }
+        } else {
+            if root_utf16 > RECYCLE_BIN_FILE_MAX_UTF16 {
+                return Err(EngineError::IoError(format!(
+                    "target file '{}' exceeds Windows Recycle Bin MAX_PATH limit ({} UTF-16 code units > {}); retry with FastPurge / --purge",
+                    display_root, root_utf16, RECYCLE_BIN_FILE_MAX_UTF16
+                )));
+            }
+            let bytes = ((root_info.nFileSizeHigh as u64) << 32) | (root_info.nFileSizeLow as u64);
+            return Ok(bytes);
+        }
+
+        let mut total_bytes: u64 = 0;
+        let mut stack: Vec<(PathBuf, usize)> = vec![(canonical_root.to_path_buf(), 0)];
+        while let Some((dir_path, rel_utf16_prefix)) = stack.pop() {
+            let pattern = make_find_pattern(&dir_path)?;
+            let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+            let find_handle = unsafe { FindFirstFileW(pattern.as_ptr(), &mut data) };
+            if find_handle == INVALID_HANDLE_VALUE {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_NO_MORE_FILES || err == ERROR_FILE_NOT_FOUND {
+                    continue;
+                }
+                return Err(EngineError::IoError(format!(
+                    "FindFirstFileW failed during Recycle Bin pre-check for '{}' (Win32 error {})",
+                    dir_path.display(),
+                    err
+                )));
+            }
+            let _find_guard = FindGuard(find_handle);
+            loop {
+                if let Some(name) = entry_os_name_from_find_data(&data) {
+                    let name_utf16 = name.encode_wide().count();
+                    let rel_utf16 = if rel_utf16_prefix == 0 {
+                        name_utf16
+                    } else {
+                        rel_utf16_prefix + 1 + name_utf16
+                    };
+                    let full_utf16 = root_utf16 + 1 + rel_utf16;
+                    if full_utf16 > RECYCLE_BIN_FILE_MAX_UTF16
+                        || rel_utf16 > RECYCLE_BIN_REL_BUDGET_UTF16
+                    {
+                        return Err(EngineError::IoError(format!(
+                            "nested path inside '{}' exceeds Windows Recycle Bin UTF-16 MAX_PATH budget (full={} > {}, rel={} > {}); aborted before modifying any stubs — retry with FastPurge / --purge",
+                            display_root,
+                            full_utf16,
+                            RECYCLE_BIN_FILE_MAX_UTF16,
+                            rel_utf16,
+                            RECYCLE_BIN_REL_BUDGET_UTF16
+                        )));
+                    }
+
+                    let attrs = data.dwFileAttributes;
+                    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    if is_reparse {
+                        // Do not recurse into reparse stubs during pre-flight.
+                    } else if is_dir {
+                        stack.push((dir_path.join(&name), rel_utf16));
+                    } else {
+                        let file_bytes =
+                            ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+                        total_bytes = total_bytes.saturating_add(file_bytes);
+                    }
+                }
+                if unsafe { FindNextFileW(find_handle, &mut data) } == 0 {
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_NO_MORE_FILES {
+                        return Err(EngineError::IoError(format!(
+                            "FindNextFileW failed during Recycle Bin pre-check for '{}' (Win32 error {})",
+                            dir_path.display(),
+                            err
+                        )));
+                    }
+                    break;
+                }
+            }
+        }
+        Ok(total_bytes)
     }
 
     /// Safe Windows Shell Recycle Bin move via `SHFileOperationW`.
-    /// - Rejects UNC network paths (where `SHFileOperationW` silently permanently deletes).
-    /// - Rejects >= 248-char target paths BEFORE mutating/unlinking any nested reparse stubs.
+    /// - Rejects UNC network paths and non-fixed drives (where Shell permanently deletes).
+    /// - Checks UTF-16 `MAX_PATH` limits across the ENTIRE subtree BEFORE unlinking any stubs
+    ///   (so valid multi-byte Arabic paths < 248 UTF-16 code units work properly).
+    /// - Queries volume `NoRecycleFiles`, `NukeOnDelete`, `MaxCapacity`, and `SHQueryRecycleBinW`
+    ///   and fails closed before modifying any stubs if moving would risk silent permanent deletion.
     /// - Resolves and pins `canonical_root` so mutable ancestor junctions cannot redirect deletion.
     /// - Always unlinks every nested junction/symlink stub FIRST using handle-pinned DFS.
     pub fn recycle_bin_entry(entry: &PlanEntry) -> Result<(u64, u64), EngineError> {
@@ -1508,16 +1975,26 @@ mod win {
                 display_path
             )));
         }
-        // Fail fast BEFORE unlinking any nested stubs if path exceeds Shell MAX_PATH limit!
-        if display_path.len() >= 248 {
-            return Err(EngineError::IoError(format!(
-                "target '{}' exceeds Windows Recycle Bin MAX_PATH limit ({} chars >= 248); retry with FastPurge / --purge",
-                entry.path.display(),
-                display_path.len()
-            )));
-        }
 
         let root_is_dir = (root_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        // Pre-check UTF-16 MAX_PATH across entire subtree AND live byte size BEFORE touching stubs!
+        let live_bytes = inspect_subtree_before_recycle(
+            &canonical_root,
+            &display_path,
+            root_is_dir,
+            &root_info,
+        )?;
+        let required_bytes = live_bytes.max(entry.expected_reclaimable_bytes);
+
+        let vol_root = volume_root_for(&canonical_root).ok_or_else(|| {
+            EngineError::ConfigError(format!(
+                "could not determine volume root for '{}' during Recycle Bin safety check",
+                display_path
+            ))
+        })?;
+        let policy = query_recycle_bin_volume_policy(&vol_root).map_err(EngineError::IoError)?;
+        evaluate_recycle_bin_safety(required_bytes, &policy).map_err(EngineError::ConfigError)?;
+
         let (stubs_unlinked, direct_root_modified) = if root_is_dir {
             unlink_reparse_stubs_pinned(&canonical_root)?
         } else {
@@ -1714,36 +2191,167 @@ mod unix_stub {
         Ok(())
     }
 
-    pub fn fast_purge_entry(entry: &PlanEntry) -> Result<(u64, u64), EngineError> {
-        validate_path_not_blocked(&entry.path)?;
-        verify_ancestor_chain_no_escape(&entry.path, entry.project_root.as_deref())?;
+    pub fn fast_purge_entry(entry: &PlanEntry) -> PurgeOutcome {
+        if let Err(e) = validate_path_not_blocked(&entry.path) {
+            return PurgeOutcome::err(e);
+        }
+        if let Err(e) = verify_ancestor_chain_no_escape(&entry.path, entry.project_root.as_deref())
+        {
+            return PurgeOutcome::err(e);
+        }
         if dir_contains_git_root(&entry.path) {
-            return Err(EngineError::BlockedPath {
+            return PurgeOutcome::err(EngineError::BlockedPath {
                 path: entry.path.clone(),
                 reason: "target directory is a Git repository root containing `.git`".to_string(),
             });
         }
-        verify_anchor_still_present(entry)?;
-        verify_root_identity_matches(entry)?;
-        let meta = std::fs::symlink_metadata(&entry.path).map_err(|e| {
-            EngineError::IoError(format!("metadata failed '{}': {}", entry.path.display(), e))
-        })?;
+        if let Err(e) = verify_anchor_still_present(entry) {
+            return PurgeOutcome::err(e);
+        }
+        if let Err(e) = verify_root_identity_matches(entry) {
+            return PurgeOutcome::err(e);
+        }
+        let meta = match std::fs::symlink_metadata(&entry.path) {
+            Ok(m) => m,
+            Err(e) => {
+                return PurgeOutcome::err(EngineError::IoError(format!(
+                    "metadata failed '{}': {}",
+                    entry.path.display(),
+                    e
+                )));
+            }
+        };
         if meta.file_type().is_symlink() {
-            return Err(EngineError::ReparseEscapeRejected {
+            return PurgeOutcome::err(EngineError::ReparseEscapeRejected {
                 path: entry.path.clone(),
                 detail: "target root is a symlink".to_string(),
             });
         }
-        if meta.is_dir() {
-            std::fs::remove_dir_all(&entry.path).map_err(|e| {
-                EngineError::IoError(format!("remove_dir_all '{}': {}", entry.path.display(), e))
-            })?;
-        } else {
-            std::fs::remove_file(&entry.path).map_err(|e| {
-                EngineError::IoError(format!("remove_file '{}': {}", entry.path.display(), e))
-            })?;
+        if !meta.is_dir() {
+            let file_bytes = meta.len();
+            return match std::fs::remove_file(&entry.path) {
+                Ok(()) => PurgeOutcome::ok(1, 0, file_bytes),
+                Err(e) => PurgeOutcome::err(EngineError::IoError(format!(
+                    "remove_file '{}': {}",
+                    entry.path.display(),
+                    e
+                ))),
+            };
         }
-        Ok((entry.file_count, 0))
+
+        // Depth-first manual deletion without following symlinks so partial failures report
+        // accurate removed file, stub, and byte counts.
+        let mut files_removed = 0u64;
+        let mut stubs_unlinked = 0u64;
+        let mut bytes_removed = 0u64;
+        let mut stack: Vec<(PathBuf, Vec<PathBuf>, bool)> =
+            vec![(entry.path.clone(), Vec::new(), false)];
+
+        while let Some((dir, pending, enumerated)) = stack.last_mut() {
+            if !*enumerated {
+                *enumerated = true;
+                let dir_path = dir.clone();
+                let rd = match std::fs::read_dir(&dir_path) {
+                    Ok(rd) => rd,
+                    Err(e) => {
+                        return PurgeOutcome {
+                            files_removed,
+                            stubs_unlinked,
+                            bytes_removed,
+                            error: Some(EngineError::IoError(format!(
+                                "read_dir '{}': {}",
+                                dir_path.display(),
+                                e
+                            ))),
+                        };
+                    }
+                };
+                for ent_res in rd {
+                    let ent = match ent_res {
+                        Ok(ent) => ent,
+                        Err(e) => {
+                            return PurgeOutcome {
+                                files_removed,
+                                stubs_unlinked,
+                                bytes_removed,
+                                error: Some(EngineError::IoError(format!(
+                                    "read_dir entry '{}': {}",
+                                    dir_path.display(),
+                                    e
+                                ))),
+                            };
+                        }
+                    };
+                    let child = ent.path();
+                    let cmeta = match std::fs::symlink_metadata(&child) {
+                        Ok(m) => m,
+                        Err(e) => {
+                            return PurgeOutcome {
+                                files_removed,
+                                stubs_unlinked,
+                                bytes_removed,
+                                error: Some(EngineError::IoError(format!(
+                                    "metadata '{}': {}",
+                                    child.display(),
+                                    e
+                                ))),
+                            };
+                        }
+                    };
+                    if cmeta.file_type().is_symlink() {
+                        if let Err(e) = std::fs::remove_file(&child) {
+                            return PurgeOutcome {
+                                files_removed,
+                                stubs_unlinked,
+                                bytes_removed,
+                                error: Some(EngineError::IoError(format!(
+                                    "unlink symlink '{}': {}",
+                                    child.display(),
+                                    e
+                                ))),
+                            };
+                        }
+                        stubs_unlinked += 1;
+                    } else if cmeta.is_dir() {
+                        pending.push(child);
+                    } else {
+                        let fsize = cmeta.len();
+                        if let Err(e) = std::fs::remove_file(&child) {
+                            return PurgeOutcome {
+                                files_removed,
+                                stubs_unlinked,
+                                bytes_removed,
+                                error: Some(EngineError::IoError(format!(
+                                    "remove_file '{}': {}",
+                                    child.display(),
+                                    e
+                                ))),
+                            };
+                        }
+                        files_removed += 1;
+                        bytes_removed = bytes_removed.saturating_add(fsize);
+                    }
+                }
+            }
+            if let Some(sub) = pending.pop() {
+                stack.push((sub, Vec::new(), false));
+            } else if let Some((done_dir, _, _)) = stack.pop() {
+                if let Err(e) = std::fs::remove_dir(&done_dir) {
+                    return PurgeOutcome {
+                        files_removed,
+                        stubs_unlinked,
+                        bytes_removed,
+                        error: Some(EngineError::IoError(format!(
+                            "remove_dir '{}': {}",
+                            done_dir.display(),
+                            e
+                        ))),
+                    };
+                }
+            }
+        }
+
+        PurgeOutcome::ok(files_removed, stubs_unlinked, bytes_removed)
     }
 
     pub fn recycle_bin_entry(entry: &PlanEntry) -> Result<(u64, u64), EngineError> {

@@ -8,13 +8,13 @@ use crate::model::{
 };
 use crate::rules::{match_project_rule, match_project_rule_anchor_only};
 use crate::shield::{
-    classify_candidate_with_norm_pins, compute_project_activity_epoch_secs, detect_rebuild_command,
-    merge_last_active_epoch_secs, normalize_path_for_match, path_starts_with_norm,
-    ActiveProcessSnapshot,
+    check_git_dirty_status, classify_candidate_with_norm_pins, compute_project_activity_epoch_secs,
+    detect_rebuild_command, merge_last_active_epoch_secs, normalize_path_for_match,
+    path_starts_with_norm, resolve_enclosing_git_dirs, ActiveProcessSnapshot, GitRepoStatus,
 };
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -25,6 +25,7 @@ struct ScanCounters {
     reclaimable_bytes: AtomicU64,
     seen_candidates: Mutex<HashSet<String>>,
     project_activity_cache: Mutex<HashMap<String, (i64, String)>>,
+    git_status_cache: Mutex<HashMap<String, GitRepoStatus>>,
     proc_snapshot: OnceLock<ActiveProcessSnapshot>,
     env_overrides: CacheEnvOverrides,
     pinned_keep_norm: Vec<String>,
@@ -53,6 +54,7 @@ impl ScanCounters {
             reclaimable_bytes: AtomicU64::new(0),
             seen_candidates: Mutex::new(HashSet::new()),
             project_activity_cache: Mutex::new(HashMap::new()),
+            git_status_cache: Mutex::new(HashMap::new()),
             proc_snapshot: OnceLock::new(),
             env_overrides: CacheEnvOverrides::capture(),
             pinned_keep_norm,
@@ -120,10 +122,49 @@ impl ScanCounters {
         cache.entry(key).or_insert_with(|| computed.clone()).clone()
     }
 
+    fn cached_git_status(&self, project_root: &Path) -> GitRepoStatus {
+        let key = match resolve_enclosing_git_dirs(project_root) {
+            Ok(Some(resolved)) => normalize_path_for_match(&resolved.worktree_root),
+            Ok(None) => return GitRepoStatus::NotGitRepo,
+            Err(detail) => {
+                return GitRepoStatus::Uncertain {
+                    worktree_root: project_root.to_path_buf(),
+                    detail,
+                };
+            }
+        };
+        {
+            let cache = self
+                .git_status_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = cache.get(&key) {
+                return hit.clone();
+            }
+        }
+        let computed = check_git_dirty_status(project_root);
+        let mut cache = self
+            .git_status_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.entry(key).or_insert_with(|| computed.clone()).clone()
+    }
+
     fn push_warning(&self, msg: String) {
         let mut w = self.warnings.lock().unwrap_or_else(|e| e.into_inner());
         w.push(msg);
     }
+}
+
+fn path_has_protected_skip_segment(path: &Path) -> bool {
+    path.components().any(|comp| {
+        if let Component::Normal(seg) = comp {
+            if let Some(s) = seg.to_str() {
+                return should_skip_dir_name(s.trim_end_matches([' ', '.']));
+            }
+        }
+        false
+    })
 }
 
 pub fn run_scan<F: Fn(ScanProgress) + Send + Sync>(
@@ -152,29 +193,69 @@ pub fn run_scan<F: Fn(ScanProgress) + Send + Sync>(
         };
     }
 
-    let mut raw_valid_roots = Vec::new();
+    let mut raw_valid_roots: Vec<(PathBuf, bool)> = Vec::new();
     for root in &opts.roots {
         let root_fs = win_fs_path(root);
-        if !root_fs.exists() {
-            counters.push_warning(format!("Scan root does not exist: {}", root.display()));
-            continue;
-        }
-        if !root_fs.is_dir() {
+        let sym_meta = match std::fs::symlink_metadata(&root_fs) {
+            Ok(m) => m,
+            Err(_) => {
+                counters.push_warning(format!("Scan root does not exist: {}", root.display()));
+                continue;
+            }
+        };
+        let root_is_reparse = meta_is_reparse(&sym_meta);
+        let target_meta = match std::fs::metadata(&root_fs) {
+            Ok(m) => m,
+            Err(_) => {
+                counters.push_warning(format!(
+                    "Scan root is a broken symlink/reparse point: {}",
+                    root.display()
+                ));
+                continue;
+            }
+        };
+        if !target_meta.is_dir() {
             counters.push_warning(format!("Scan root is not a directory: {}", root.display()));
             continue;
         }
-        raw_valid_roots.push(root.clone());
+
+        let canon_target = std::fs::canonicalize(&root_fs).ok();
+        if path_has_protected_skip_segment(root)
+            || canon_target
+                .as_deref()
+                .is_some_and(path_has_protected_skip_segment)
+        {
+            counters.push_warning(format!(
+                "Scan root resolves into a protected OS or .git directory and was skipped: {}",
+                root.display()
+            ));
+            continue;
+        }
+
+        if root_is_reparse {
+            let dest_desc = canon_target
+                .as_ref()
+                .map(|c| c.display().to_string())
+                .unwrap_or_else(|| "<unresolved>".to_string());
+            counters.push_warning(format!(
+                "Scan root '{}' is a symlink/reparse point resolving to '{}'; root itself excluded from direct deletion",
+                root.display(),
+                dest_desc
+            ));
+        }
+
+        raw_valid_roots.push((root.clone(), root_is_reparse));
     }
 
     // Prune exact duplicates and nested descendant roots up front so the walk operates
     // over strictly disjoint directory trees without locking a global visited-dirs mutex.
     let valid_roots = prune_overlapping_roots(raw_valid_roots);
 
-    valid_roots.par_iter().for_each(|root| {
+    valid_roots.par_iter().for_each(|(root, root_is_reparse)| {
         scan_dir_recursive(
             root,
             0,
-            false,
+            *root_is_reparse,
             max_depth,
             now_secs,
             opts,
@@ -228,32 +309,33 @@ pub fn run_scan<F: Fn(ScanProgress) + Send + Sync>(
     }
 }
 
-fn prune_overlapping_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut entries: Vec<(PathBuf, String, String)> = roots
+fn prune_overlapping_roots(roots: Vec<(PathBuf, bool)>) -> Vec<(PathBuf, bool)> {
+    let mut entries: Vec<(PathBuf, bool, String, String)> = roots
         .into_iter()
-        .map(|p| {
+        .map(|(p, is_rep)| {
             let lex = normalize_path_for_match(&p);
             let canon = std::fs::canonicalize(win_fs_path(&p))
                 .map(|c| normalize_path_for_match(&c))
                 .unwrap_or_else(|_| lex.clone());
-            (p, lex, canon)
+            (p, is_rep, lex, canon)
         })
         .collect();
-    // Sort shortest CANONICAL paths first (then lexical) so canonical ancestors are
-    // always kept even when a descendant is supplied via a shorter junction/symlink alias.
+    // Sort shortest CANONICAL paths first (then non-reparse before reparse, then lexical) so
+    // canonical ancestors are always kept even when a descendant is supplied via a shorter alias.
     entries.sort_by(|a, b| {
-        a.2.len()
-            .cmp(&b.2.len())
-            .then_with(|| a.1.len().cmp(&b.1.len()))
-            .then_with(|| a.2.cmp(&b.2))
+        a.3.len()
+            .cmp(&b.3.len())
             .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.len().cmp(&b.2.len()))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.2.cmp(&b.2))
     });
 
     let mut kept_lex: Vec<String> = Vec::new();
     let mut kept_canon: Vec<String> = Vec::new();
-    let mut out: Vec<PathBuf> = Vec::new();
+    let mut out: Vec<(PathBuf, bool)> = Vec::new();
 
-    for (path, lex, canon) in entries {
+    for (path, is_rep, lex, canon) in entries {
         if kept_lex.iter().any(|k| path_starts_with_norm(&lex, k))
             || kept_canon.iter().any(|k| path_starts_with_norm(&canon, k))
         {
@@ -261,7 +343,7 @@ fn prune_overlapping_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
         }
         kept_lex.push(lex);
         kept_canon.push(canon);
-        out.push(path);
+        out.push((path, is_rep));
     }
     out
 }
@@ -292,17 +374,18 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
     let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
     // Skip OS system roots & `.git` internals (never recurse inside them).
-    if depth > 0 && should_skip_dir_name(dir_name) {
+    if should_skip_dir_name(dir_name) {
         return;
     }
 
-    // Never descend into symlinks or NTFS junctions when walking scan roots.
+    // Never descend into symlinks or NTFS junctions discovered during traversal (`depth > 0`).
     if depth > 0 && dir_is_reparse {
         // Match using ONLY dir_name + sibling anchor (NEVER traverse inside the reparse point!)
         // so reparse-root project artifacts still surface as non-deletable ReviewFirst warnings.
         if let Some((rule, proj_holder, proof)) = match_project_rule_anchor_only(dir, dir_name) {
             let proj_root = Some(proj_holder.0.as_path());
             let proj_act = counters.cached_project_activity(&proj_holder.0);
+            let git_status = counters.cached_git_status(&proj_holder.0);
             let (last_active_epoch_secs, active_source) =
                 merge_last_active_epoch_secs(Some(&proj_act), dir, 0);
             let age_secs = now_secs.saturating_sub(last_active_epoch_secs).max(0) as u64;
@@ -315,6 +398,7 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
                     true,
                     age_secs,
                     &active_source,
+                    Some(&git_status),
                     counters.proc_snapshot(),
                     &counters.pinned_keep_norm,
                     opts,
@@ -349,33 +433,37 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
         return;
     }
 
-    // 1. Check fast name-based AI model caches / global package caches / stale agent caches.
-    if let Some(maybe_item) = try_match_ai_or_global_cache(
-        dir,
-        dir_name,
-        now_secs,
-        &counters.proc_snapshot,
-        &counters.pinned_keep_norm,
-        &counters.env_overrides,
-        opts,
-    ) {
-        if let Some(item) = maybe_item {
-            let path_str = item.path.to_string_lossy().into_owned();
-            if counters.record_candidate(item).is_some() {
-                if let Some(cb) = on_progress {
-                    cb(ScanProgress {
-                        dirs_visited: counters.dirs_visited.load(Ordering::Relaxed),
-                        matches_found: counters.matches_found.load(Ordering::Relaxed),
-                        reclaimable_bytes_so_far: counters
-                            .reclaimable_bytes
-                            .load(Ordering::Relaxed),
-                        current_path: path_str,
-                    });
+    // 1. Check fast name-based AI model caches / global package caches / stale agent caches
+    //    (skip direct root match when `dir_is_reparse` at depth 0 so a symlinked scan root itself
+    //    can never be emitted as a deletable cache target).
+    if !dir_is_reparse {
+        if let Some(matched_items) = try_match_ai_or_global_cache(
+            dir,
+            dir_name,
+            now_secs,
+            &counters.proc_snapshot,
+            &counters.pinned_keep_norm,
+            &counters.env_overrides,
+            opts,
+        ) {
+            for item in matched_items {
+                let path_str = item.path.to_string_lossy().into_owned();
+                if counters.record_candidate(item).is_some() {
+                    if let Some(cb) = on_progress {
+                        cb(ScanProgress {
+                            dirs_visited: counters.dirs_visited.load(Ordering::Relaxed),
+                            matches_found: counters.matches_found.load(Ordering::Relaxed),
+                            reclaimable_bytes_so_far: counters
+                                .reclaimable_bytes
+                                .load(Ordering::Relaxed),
+                            current_path: path_str,
+                        });
+                    }
                 }
             }
+            // Never recurse inside a recognized AI/global cache directory.
+            return;
         }
-        // Never recurse inside a recognized AI/global cache directory.
-        return;
     }
 
     // 2. Check project artifact rules (strict anchor + internal marker verification, O(1) pre-filter).
@@ -384,6 +472,7 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
             let usage = measure_path(dir);
             let proj_root = Some(proj_holder.0.as_path());
             let proj_act = counters.cached_project_activity(&proj_holder.0);
+            let git_status = counters.cached_git_status(&proj_holder.0);
             let (last_active_epoch_secs, active_source) =
                 merge_last_active_epoch_secs(Some(&proj_act), dir, usage.newest_mtime_secs);
             let age_secs = now_secs.saturating_sub(last_active_epoch_secs).max(0) as u64;
@@ -397,6 +486,7 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
                     usage.is_reparse_root,
                     age_secs,
                     &active_source,
+                    Some(&git_status),
                     counters.proc_snapshot(),
                     &counters.pinned_keep_norm,
                     opts,
@@ -455,7 +545,7 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
     };
 
     let collect_subdirs = depth < max_depth;
-    let check_gguf = opts.include_ai_caches;
+    let check_gguf = opts.include_ai_caches && !dir_is_reparse;
     let mut subdirs: Vec<(PathBuf, bool)> = Vec::new();
     let mut direct_gguf_files = Vec::new();
     let mut has_git_or_project_manifest = false;
@@ -500,6 +590,7 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
             now_secs,
             counters.proc_snapshot(),
             &counters.pinned_keep_norm,
+            &counters.env_overrides,
             opts,
         ) {
             let path_str = item.path.to_string_lossy().into_owned();
@@ -563,8 +654,7 @@ fn is_dir_like_reparse_meta(meta: &std::fs::Metadata) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = meta;
-        false
+        meta.file_type().is_symlink()
     }
 }
 
@@ -573,7 +663,7 @@ fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
         && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
-fn is_project_root_manifest_file(name: &str) -> bool {
+pub(crate) fn is_project_root_manifest_file(name: &str) -> bool {
     const EXACT_MANIFESTS: &[&str] = &[
         "cargo.toml",
         "package.json",
