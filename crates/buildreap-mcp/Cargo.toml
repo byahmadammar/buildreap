@@ -10,7 +10,6 @@ description = "Zero-config JSON-RPC 2.0 stdio MCP server exposing BuildReap safe
 [dependencies]
 buildreap-core.workspace = true
 buildreap-engine.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

@@ -70,7 +70,7 @@ pub struct ScanArgs {
     /// Write a self-contained shareable HTML disk-bloat report to FILE
     #[arg(long, value_name = "FILE")]
     pub html: Option<PathBuf>,
-    /// Mask user home directory prefixes in generated HTML reports for safe sharing
+    /// Mask user home directory prefixes in generated reports (HTML, JSON, CSV, and table) for safe sharing
     #[arg(long)]
     pub redact_paths: bool,
 }
@@ -148,6 +148,9 @@ pub struct DoctorArgs {
     /// Emit JSON diagnostics
     #[arg(long)]
     pub json: bool,
+    /// Mask user home directory prefixes in doctor output for safe bug-report sharing
+    #[arg(long)]
+    pub redact_paths: bool,
 }
 
 #[derive(Debug, Args)]
@@ -233,6 +236,12 @@ pub fn build_scan_options(
     })
 }
 
+fn current_home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
 fn cmd_scan(args: ScanArgs) -> Result<(), String> {
     let data_dir = portable_data_dir();
     let include_ai = !args.no_ai_caches && args.include_ai_caches;
@@ -244,7 +253,13 @@ fn cmd_scan(args: ScanArgs) -> Result<(), String> {
         &data_dir,
     )?;
 
-    let report = scan(&opts);
+    let raw_report = scan(&opts);
+    let home_dir = current_home_dir();
+    let report = if args.redact_paths {
+        buildreap_core::redact::redact_scan_report(&raw_report, home_dir.as_deref())
+    } else {
+        raw_report
+    };
     if let Some(ref html_path) = args.html {
         html_report::write_html_report(&report, html_path, args.redact_paths)?;
         if args.json || args.csv {
@@ -688,7 +703,7 @@ fn cmd_doctor(args: DoctorArgs) -> Result<(), String> {
         serde_json::to_string(&exe_cmd).unwrap_or_else(|_| "\"buildreap\"".to_string())
     );
 
-    let report = DoctorReport {
+    let mut report = DoctorReport {
         version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
@@ -701,6 +716,37 @@ fn cmd_doctor(args: DoctorArgs) -> Result<(), String> {
         ai_and_global_cache_roots: cache_roots,
         mcp_setup_snippet: mcp_snippet,
     };
+
+    if args.redact_paths {
+        let home_dir = current_home_dir();
+        let home_ref = home_dir.as_deref();
+        report.portable_data_dir = PathBuf::from(buildreap_core::redact::redact_path_str(
+            &report.portable_data_dir.to_string_lossy(),
+            home_ref,
+        ));
+        report.keep_list_warning = report
+            .keep_list_warning
+            .as_deref()
+            .map(|w| buildreap_core::redact::redact_text_for_sharing(w, home_ref));
+        report.default_scan_roots = report
+            .default_scan_roots
+            .iter()
+            .map(|p| {
+                PathBuf::from(buildreap_core::redact::redact_path_str(
+                    &p.to_string_lossy(),
+                    home_ref,
+                ))
+            })
+            .collect();
+        for root in &mut report.ai_and_global_cache_roots {
+            root.path = PathBuf::from(buildreap_core::redact::redact_path_str(
+                &root.path.to_string_lossy(),
+                home_ref,
+            ));
+        }
+        report.mcp_setup_snippet =
+            buildreap_core::redact::redact_text_for_sharing(&report.mcp_setup_snippet, home_ref);
+    }
 
     if args.json {
         let out = serde_json::to_string_pretty(&report)

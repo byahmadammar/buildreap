@@ -19,9 +19,13 @@ $UserHome = $env:USERPROFILE
 $RemapFlags = @(
     '-C target-feature=+crt-static',
     "--remap-path-prefix=$RepoRoot=/buildreap",
+    "--remap-path-prefix=\\?\$RepoRoot=/buildreap",
     "--remap-path-prefix=$CargoHome=/cargo",
+    "--remap-path-prefix=\\?\$CargoHome=/cargo",
     "--remap-path-prefix=$RustupHome=/rustup",
-    "--remap-path-prefix=$UserHome=/user"
+    "--remap-path-prefix=\\?\$RustupHome=/rustup",
+    "--remap-path-prefix=$UserHome=/user",
+    "--remap-path-prefix=\\?\$UserHome=/user"
 )
 $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = ($RemapFlags -join ' ')
 
@@ -36,15 +40,15 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # 2. Clippy strict lint gate
-Write-Host "[build] Running cargo clippy --workspace --all-targets -- -D warnings..."
-cargo clippy --workspace --all-targets --offline -- -D warnings
+Write-Host "[build] Running cargo clippy --workspace --all-targets --locked --offline -- -D warnings..."
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 if ($LASTEXITCODE -ne 0) {
     throw "cargo clippy failed (exit $LASTEXITCODE)"
 }
 
 # 3. Transitive license compliance gate (fail on strong/weak copyleft)
 Write-Host "[build] Checking transitive crate licenses..."
-$MetadataRaw = cargo metadata --format-version 1 --offline
+$MetadataRaw = cargo metadata --format-version 1 --locked --offline
 if ($LASTEXITCODE -ne 0) {
     throw "cargo metadata failed (exit $LASTEXITCODE)"
 }
@@ -77,7 +81,7 @@ Write-Host "[build] License gate passed ($($Metadata.packages.Count) packages ch
 # 4. Release binary build (timed)
 Write-Host "[build] Building release binary (x86_64-pc-windows-msvc)..."
 $ReleaseTimer = [System.Diagnostics.Stopwatch]::StartNew()
-cargo build --release --target x86_64-pc-windows-msvc --offline -j 10
+cargo build --release --target x86_64-pc-windows-msvc --locked --offline -j 10
 $BuildExit = $LASTEXITCODE
 $ReleaseTimer.Stop()
 if ($BuildExit -ne 0) {
@@ -93,7 +97,7 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $ManifestJsonPath = Join-Path $OutDir 'test_binaries_manifest.json'
 $BuildInfoPath = Join-Path $OutDir 'build_timing.json'
 
-$JsonLines = cargo test --workspace --target x86_64-pc-windows-msvc --no-run --offline --message-format=json -j 10
+$JsonLines = cargo test --workspace --target x86_64-pc-windows-msvc --no-run --locked --offline --message-format=json -j 10
 if ($LASTEXITCODE -ne 0) {
     throw "cargo test --no-run failed (exit $LASTEXITCODE)"
 }

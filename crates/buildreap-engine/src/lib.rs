@@ -11,10 +11,11 @@ use std::path::PathBuf;
 pub use blocklist::validate_path_not_blocked;
 pub use keep_list::{
     add_keep_path, is_path_pinned, load_keep_list, remove_keep_path, save_keep_list,
+    ResolvedKeepList,
 };
 pub use plan::{
-    build_dry_run_plan, compute_plan_sha256, execute_cleanup_plan, load_and_verify_plan_file,
-    save_plan_to_file, verify_plan_integrity,
+    build_dry_run_plan, compute_plan_sha256, compute_plan_sha256_for_mode, execute_cleanup_plan,
+    load_and_verify_plan_file, save_plan_to_file, verify_plan_integrity,
 };
 pub use toctou_win32::{
     capture_root_identity, query_free_space, resolve_final_target_path,
@@ -379,7 +380,8 @@ mod tests {
             entries: vec![e1],
             plan_sha256: compute_plan_sha256(&[], 1),
         };
-        plan.plan_sha256 = compute_plan_sha256(&plan.entries, plan.schema_version);
+        plan.plan_sha256 =
+            compute_plan_sha256_for_mode(&plan.entries, plan.schema_version, plan.mode_hint);
         assert!(verify_plan_integrity(&plan, true, Some(tmp.path())).is_ok());
 
         // Single-character hash tamper must fail
@@ -471,8 +473,15 @@ mod tests {
         assert!(bak.exists());
         assert_eq!(fs::read_to_string(&bak).unwrap(), "{ not valid json !!!");
 
-        // Case-insensitive prefix pin check
+        // Corrupt keep_list.json must not be overwritten by pin mutations.
         let proj = PathBuf::from(r"C:\DevWorkspace\MyApp");
+        assert!(matches!(
+            add_keep_path(&proj, Some("prod".to_string()), Some(&data_dir)),
+            Err(EngineError::ConfigError(_))
+        ));
+        fs::remove_file(&keep_file).unwrap();
+
+        // Case-insensitive prefix pin check
         let list = add_keep_path(&proj, Some("prod".to_string()), Some(&data_dir)).unwrap();
         assert!(is_path_pinned(Path::new(r"c:\devworkspace\myapp"), &list));
         assert!(is_path_pinned(
@@ -624,8 +633,11 @@ mod tests {
         // Unsupported schema_version must fail even when re-hashed
         let mut bad_schema = plan.clone();
         bad_schema.schema_version = 99;
-        bad_schema.plan_sha256 =
-            compute_plan_sha256(&bad_schema.entries, bad_schema.schema_version);
+        bad_schema.plan_sha256 = compute_plan_sha256_for_mode(
+            &bad_schema.entries,
+            bad_schema.schema_version,
+            bad_schema.mode_hint,
+        );
         assert!(matches!(
             verify_plan_integrity(&bad_schema, true, Some(tmp.path())),
             Err(EngineError::ConfigError(_))
@@ -687,5 +699,325 @@ mod tests {
             ..entry
         };
         assert!(verify_anchor_still_present(&unity_entry).is_ok());
+    }
+
+    #[test]
+    fn mode_hint_is_bound_by_plan_sha256_and_non_utf8_project_root_does_not_collapse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("rust-app");
+        let target = proj.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(proj.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        fs::write(target.join("artifact.bin"), vec![1u8; 256]).unwrap();
+
+        let cand = dummy_candidate(target.clone(), Some(proj.clone()), SafetyClass::SafeStale);
+
+        let plan = build_dry_run_plan(&[cand], CleanupMode::RecycleBin, false).unwrap();
+        let data_dir = tmp.path().join("data");
+        assert!(verify_plan_integrity(&plan, true, Some(&data_dir)).is_ok());
+
+        // Escalating mode_hint from RecycleBin to FastPurge without re-signing MUST fail.
+        let mut escalated = plan.clone();
+        escalated.mode_hint = CleanupMode::FastPurge;
+        assert!(matches!(
+            verify_plan_integrity(&escalated, true, Some(&data_dir)),
+            Err(EngineError::InvalidPlanHash { .. })
+        ));
+        let escalated_path = tmp.path().join("escalated.json");
+        save_plan_to_file(&escalated, &escalated_path).unwrap();
+        assert!(matches!(
+            load_and_verify_plan_file(&escalated_path),
+            Err(EngineError::InvalidPlanHash { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            let mut non_utf8_entry = plan.entries[0].clone();
+            non_utf8_entry.project_root = Some(PathBuf::from(OsString::from_vec(
+                b"/tmp/proj_\xff_bad".to_vec(),
+            )));
+            let digest = compute_plan_sha256_for_mode(
+                std::slice::from_ref(&non_utf8_entry),
+                1,
+                CleanupMode::RecycleBin,
+            );
+            let empty_digest = compute_plan_sha256_for_mode(&[], 1, CleanupMode::RecycleBin);
+            assert_ne!(
+                digest, empty_digest,
+                "non-UTF-8 project_root must never silently collapse to empty-entries digest"
+            );
+        }
+    }
+
+    #[test]
+    fn keep_list_refuses_overwrite_when_corrupt_or_unreadable_and_resolves_relative_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // 1. Corrupt keep_list.json must block add_keep_path and remove_keep_path (never silently wipe pins).
+        let keep_file = data_dir.join("keep_list.json");
+        fs::write(&keep_file, "{ corrupt json").unwrap();
+        let proj_b = tmp.path().join("proj_b");
+        assert!(matches!(
+            add_keep_path(&proj_b, None, Some(&data_dir)),
+            Err(EngineError::ConfigError(_))
+        ));
+        assert!(matches!(
+            remove_keep_path(&proj_b, Some(&data_dir)),
+            Err(EngineError::ConfigError(_))
+        ));
+        assert_eq!(fs::read_to_string(&keep_file).unwrap(), "{ corrupt json");
+
+        // 2. Clean keep_list resolves relative paths to absolute paths.
+        fs::remove_file(&keep_file).unwrap();
+        let added = add_keep_path(Path::new("./synthetic_rel_project"), None, Some(&data_dir))
+            .expect("add relative keep path");
+        assert_eq!(added.entries.len(), 1);
+        assert!(
+            added.entries[0].path.is_absolute(),
+            "persisted keep_list path must be absolute, got: {:?}",
+            added.entries[0].path
+        );
+
+        // 3. Unreadable keep_list.json (chmod 000 on Unix) must not be overwritten by add_keep_path.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let proj_a = tmp.path().join("proj_a");
+            fs::create_dir_all(&proj_a).unwrap();
+            add_keep_path(&proj_a, Some("critical".into()), Some(&data_dir)).unwrap();
+            fs::set_permissions(&keep_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let err = add_keep_path(&proj_b, None, Some(&data_dir));
+            fs::set_permissions(&keep_file, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(matches!(err, Err(EngineError::ConfigError(_))));
+
+            let reloaded = load_keep_list(Some(&data_dir));
+            assert!(reloaded.warning.is_none());
+            assert!(
+                is_path_pinned(&proj_a, &reloaded),
+                "existing pin must survive rejected write while keep_list.json was unreadable"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipts_never_collide_same_second_and_execution_blocks_post_plan_edits_and_unix_toctou() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+
+        // 1. Two cleanups within the same UTC second must produce two distinct receipt files.
+        let p1 = tmp.path().join("app1");
+        let t1 = p1.join("target");
+        fs::create_dir_all(&t1).unwrap();
+        fs::write(p1.join("Cargo.toml"), "[package]\nname = \"a1\"\n").unwrap();
+        fs::write(t1.join("a.bin"), b"1234").unwrap();
+
+        let p2 = tmp.path().join("app2");
+        let t2 = p2.join("target");
+        fs::create_dir_all(&t2).unwrap();
+        fs::write(p2.join("Cargo.toml"), "[package]\nname = \"a2\"\n").unwrap();
+        fs::write(t2.join("b.bin"), b"5678").unwrap();
+
+        let make_cand = |proj: &Path, target: &Path| {
+            dummy_candidate(
+                target.to_path_buf(),
+                Some(proj.to_path_buf()),
+                SafetyClass::SafeStale,
+            )
+        };
+
+        let plan1 =
+            build_dry_run_plan(&[make_cand(&p1, &t1)], CleanupMode::FastPurge, false).unwrap();
+        let plan2 =
+            build_dry_run_plan(&[make_cand(&p2, &t2)], CleanupMode::FastPurge, false).unwrap();
+
+        let r1 = execute_cleanup_plan(
+            &plan1,
+            CleanupMode::FastPurge,
+            true,
+            Some(&data_dir),
+            None::<&fn(usize, usize, &Path)>,
+        )
+        .unwrap();
+        let r2 = execute_cleanup_plan(
+            &plan2,
+            CleanupMode::FastPurge,
+            true,
+            Some(&data_dir),
+            None::<&fn(usize, usize, &Path)>,
+        )
+        .unwrap();
+        assert_eq!(r1.succeeded_count, 1);
+        assert_eq!(r2.succeeded_count, 1);
+        assert_ne!(r1.json_receipt_path, r2.json_receipt_path);
+        assert!(r1.json_receipt_path.as_ref().unwrap().is_file());
+        assert!(r2.json_receipt_path.as_ref().unwrap().is_file());
+
+        // 2. Post-plan project activity (source edit after plan creation) must reject deletion.
+        let p3 = tmp.path().join("app3");
+        let t3 = p3.join("target");
+        fs::create_dir_all(p3.join("src")).unwrap();
+        fs::create_dir_all(&t3).unwrap();
+        fs::write(p3.join("Cargo.toml"), "[package]\nname = \"a3\"\n").unwrap();
+        fs::write(p3.join("src/lib.rs"), "pub fn v1() {}").unwrap();
+        fs::write(t3.join("keep.bin"), b"KEEP").unwrap();
+
+        let mut plan3 =
+            build_dry_run_plan(&[make_cand(&p3, &t3)], CleanupMode::FastPurge, false).unwrap();
+        // Simulate a plan created 2 minutes before the developer edited src/lib.rs.
+        plan3.created_at_utc = (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+        fs::write(p3.join("src/lib.rs"), "pub fn v2_active_edit() {}").unwrap();
+
+        let r3 = execute_cleanup_plan(
+            &plan3,
+            CleanupMode::FastPurge,
+            true,
+            Some(&data_dir),
+            None::<&fn(usize, usize, &Path)>,
+        )
+        .unwrap();
+        assert_eq!(r3.succeeded_count, 0);
+        assert_eq!(r3.failed_count, 1);
+        assert!(r3.results[0].skipped_or_rejected);
+        assert!(
+            t3.join("keep.bin").is_file(),
+            "newly active project's target must survive"
+        );
+
+        // 3. Unix ancestor symlink swap between project_root and nested artifact must be rejected.
+        let nested_proj = tmp.path().join("nested_app");
+        let nested = nested_proj.join("nested");
+        let nested_target = nested.join("target");
+        let outside = tmp.path().join("outside_sensitive");
+        fs::create_dir_all(&nested_target).unwrap();
+        fs::create_dir_all(outside.join("target")).unwrap();
+        fs::write(
+            nested_proj.join("Cargo.toml"),
+            "[package]\nname = \"nested\"\n",
+        )
+        .unwrap();
+        fs::write(outside.join("target/canary.txt"), b"DO_NOT_DELETE").unwrap();
+
+        let nested_plan = build_dry_run_plan(
+            &[make_cand(&nested_proj, &nested_target)],
+            CleanupMode::FastPurge,
+            false,
+        )
+        .unwrap();
+
+        // Replace intermediate `nested` directory with symlink pointing to `outside`.
+        fs::remove_dir_all(&nested).unwrap();
+        std::os::unix::fs::symlink(&outside, &nested).unwrap();
+
+        let r_sym = execute_cleanup_plan(
+            &nested_plan,
+            CleanupMode::FastPurge,
+            true,
+            Some(&data_dir),
+            None::<&fn(usize, usize, &Path)>,
+        );
+        // Either verify_plan_integrity or fast_purge_entry rejects it; outside canary must survive.
+        if let Ok(rec) = r_sym {
+            assert_eq!(rec.succeeded_count, 0);
+            assert!(rec.results[0].skipped_or_rejected);
+        }
+        assert!(
+            outside.join("target/canary.txt").is_file(),
+            "ancestor symlink swap must never delete files outside project root"
+        );
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark; run with `cargo test -p buildreap-engine --release perf_benchmark_verify_plan_keep_list -- --ignored --nocapture`"]
+    fn perf_benchmark_verify_plan_keep_list() {
+        use std::time::Instant;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Create 50 pinned keep-list directories on disk.
+        for k in 0..50usize {
+            let pin_dir = tmp.path().join("pinned").join(format!("proj_{k:03}"));
+            fs::create_dir_all(&pin_dir).unwrap();
+            add_keep_path(&pin_dir, None, Some(&data_dir)).unwrap();
+        }
+
+        // Create 60 unpinned candidate artifact directories with valid Cargo.toml anchors.
+        let mut candidates = Vec::with_capacity(60);
+        for p in 0..60usize {
+            let proj = tmp.path().join("work").join(format!("app_{p:03}"));
+            let target = proj.join("target");
+            fs::create_dir_all(&target).unwrap();
+            fs::write(proj.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+            candidates.push(dummy_candidate(target, Some(proj), SafetyClass::SafeStale));
+        }
+        let plan = build_dry_run_plan(&candidates, CleanupMode::FastPurge, false).unwrap();
+
+        let t0 = Instant::now();
+        verify_plan_integrity(&plan, true, Some(&data_dir)).unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("BENCH buildreap verify_plan_60x50={elapsed_ms:.2}ms");
+    }
+
+    #[test]
+    fn resolved_keep_list_equivalence_and_atomic_persistence_regression() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let real_proj = tmp.path().join("real_project");
+        let real_target = real_proj.join("target");
+        let sibling_proj = tmp.path().join("real_project_sibling");
+        fs::create_dir_all(&real_target).unwrap();
+        fs::create_dir_all(&sibling_proj).unwrap();
+
+        #[cfg(unix)]
+        let alias_proj = {
+            let link = tmp.path().join("alias_project");
+            std::os::unix::fs::symlink(&real_proj, &link).unwrap();
+            link
+        };
+
+        // Pin the alias (on Unix) or real_proj, then verify atomic write leaves zero .tmp files.
+        #[cfg(unix)]
+        let pinned_root = alias_proj.clone();
+        #[cfg(not(unix))]
+        let pinned_root = real_proj.clone();
+
+        let list = add_keep_path(&pinned_root, Some("keep me".to_string()), Some(&data_dir))
+            .expect("add_keep_path should succeed");
+        let resolved = ResolvedKeepList::from_keep_list(&list);
+
+        assert_eq!(
+            resolved.is_path_pinned(&real_target),
+            is_path_pinned(&real_target, &list)
+        );
+        assert!(resolved.is_path_pinned(&real_target));
+        assert_eq!(
+            resolved.is_path_pinned(&sibling_proj),
+            is_path_pinned(&sibling_proj, &list)
+        );
+        assert!(!resolved.is_path_pinned(&sibling_proj));
+
+        // Verify repeated atomic saves leave no stray .tmp files in data_dir.
+        save_keep_list(&list, Some(&data_dir)).unwrap();
+        let leftovers: Vec<_> = fs::read_dir(&data_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "atomic keep_list persistence must not leave stray temp files: {:?}",
+            leftovers
+        );
     }
 }

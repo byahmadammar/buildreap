@@ -1586,6 +1586,9 @@ mod unix_stub {
     use std::path::PathBuf;
 
     pub fn capture_root_identity(path: &Path) -> Result<RootIdentity, EngineError> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
         let meta = std::fs::symlink_metadata(path).map_err(|e| {
             EngineError::IoError(format!("metadata failed for '{}': {}", path.display(), e))
         })?;
@@ -1596,7 +1599,15 @@ mod unix_stub {
             .map(|d| d.as_nanos() as i128)
             .unwrap_or(0);
         let is_reparse = meta.file_type().is_symlink();
-        Ok((mtime_nanos, None, is_reparse))
+        #[cfg(unix)]
+        let file_id = Some((
+            meta.dev() as u32,
+            (meta.ino() >> 32) as u32,
+            meta.ino() as u32,
+        ));
+        #[cfg(not(unix))]
+        let file_id = None;
+        Ok((mtime_nanos, file_id, is_reparse))
     }
 
     pub fn resolve_final_target_path(path: &Path) -> Result<PathBuf, EngineError> {
@@ -1649,11 +1660,47 @@ mod unix_stub {
 
     pub fn verify_ancestor_chain_no_escape(
         target: &Path,
-        _project_root: Option<&Path>,
+        project_root: Option<&Path>,
     ) -> Result<(), EngineError> {
+        // Verify no intermediate component between `project_root` (if supplied) and `target`
+        // has been swapped for a symlink redirecting outside the project boundary.
+        if let Some(root) = project_root {
+            if let Ok(rel) = target.strip_prefix(root) {
+                let mut cur = root.to_path_buf();
+                for comp in rel.components() {
+                    cur.push(comp.as_os_str());
+                    if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                        if meta_is_reparse(&meta) {
+                            return Err(EngineError::ReparseEscapeRejected {
+                                path: target.to_path_buf(),
+                                detail: format!(
+                                    "ancestor '{}' inside project root is a symlink",
+                                    cur.display()
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         if target.symlink_metadata().is_ok() {
             let resolved = resolve_final_target_path(target)?;
             validate_path_not_blocked(&resolved)?;
+            if let Some(root) = project_root {
+                if let Ok(canon_root) = std::fs::canonicalize(root) {
+                    if !resolved.starts_with(&canon_root) {
+                        return Err(EngineError::ReparseEscapeRejected {
+                            path: target.to_path_buf(),
+                            detail: format!(
+                                "resolved target '{}' escapes project root '{}'",
+                                resolved.display(),
+                                canon_root.display()
+                            ),
+                        });
+                    }
+                }
+            }
             if dir_contains_git_root(&resolved) {
                 return Err(EngineError::BlockedPath {
                     path: target.to_path_buf(),
@@ -1669,6 +1716,7 @@ mod unix_stub {
 
     pub fn fast_purge_entry(entry: &PlanEntry) -> Result<(u64, u64), EngineError> {
         validate_path_not_blocked(&entry.path)?;
+        verify_ancestor_chain_no_escape(&entry.path, entry.project_root.as_deref())?;
         if dir_contains_git_root(&entry.path) {
             return Err(EngineError::BlockedPath {
                 path: entry.path.clone(),

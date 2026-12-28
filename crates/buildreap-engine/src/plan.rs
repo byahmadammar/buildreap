@@ -2,7 +2,7 @@ use crate::blocklist::{
     is_unc_path, normalize_for_comparison, path_has_windows_reserved_device_name,
     validate_path_not_blocked, volume_root_for,
 };
-use crate::keep_list::{atomic_write_file, is_path_pinned, load_keep_list};
+use crate::keep_list::{atomic_write_file, load_keep_list, ResolvedKeepList};
 use crate::toctou_win32::{
     capture_root_identity, dir_contains_git_root, fast_purge_entry, meta_is_reparse,
     query_free_space, recycle_bin_entry, try_resolve_final_target_path_if_exists,
@@ -10,7 +10,7 @@ use crate::toctou_win32::{
 };
 use crate::{
     portable_data_dir, CleanupMode, CleanupPlan, CleanupReceipt, DriveSpaceDelta, EngineError,
-    EntryResult, KeepList, PlanEntry,
+    EntryResult, PlanEntry,
 };
 use buildreap_core::{CandidateItem, SafetyClass};
 use sha2::{Digest, Sha256};
@@ -90,8 +90,11 @@ fn validate_no_duplicate_or_overlapping_paths(paths: &[&Path]) -> Result<(), Eng
 
 /// Check whether `entry` (by lexical OR resolved canonical path, including `project_root`)
 /// is protected by `keep_list`.
-fn check_entry_not_pinned(entry: &PlanEntry, keep_list: &KeepList) -> Result<(), EngineError> {
-    if is_path_pinned(&entry.path, keep_list) {
+fn check_entry_not_pinned(
+    entry: &PlanEntry,
+    keep_list: &ResolvedKeepList,
+) -> Result<(), EngineError> {
+    if keep_list.is_path_pinned(&entry.path) {
         return Err(EngineError::LockedOrUnsafe {
             path: entry.path.clone(),
             safety: SafetyClass::PinnedKeep,
@@ -100,7 +103,7 @@ fn check_entry_not_pinned(entry: &PlanEntry, keep_list: &KeepList) -> Result<(),
     }
 
     if let Some(ref proj_root) = entry.project_root {
-        if is_path_pinned(proj_root, keep_list) {
+        if keep_list.is_path_pinned(proj_root) {
             return Err(EngineError::LockedOrUnsafe {
                 path: entry.path.clone(),
                 safety: SafetyClass::PinnedKeep,
@@ -125,7 +128,7 @@ fn check_entry_not_pinned(entry: &PlanEntry, keep_list: &KeepList) -> Result<(),
                 ),
             });
         }
-        if is_path_pinned(&resolved_target, keep_list) {
+        if keep_list.is_path_pinned(&resolved_target) {
             return Err(EngineError::LockedOrUnsafe {
                 path: entry.path.clone(),
                 safety: SafetyClass::PinnedKeep,
@@ -139,7 +142,7 @@ fn check_entry_not_pinned(entry: &PlanEntry, keep_list: &KeepList) -> Result<(),
 
     if let Some(ref proj_root) = entry.project_root {
         if let Some(resolved_proj) = try_resolve_final_target_path_if_exists(proj_root)? {
-            if is_path_pinned(&resolved_proj, keep_list) {
+            if keep_list.is_path_pinned(&resolved_proj) {
                 return Err(EngineError::LockedOrUnsafe {
                     path: entry.path.clone(),
                     safety: SafetyClass::PinnedKeep,
@@ -155,8 +158,12 @@ fn check_entry_not_pinned(entry: &PlanEntry, keep_list: &KeepList) -> Result<(),
     Ok(())
 }
 
-/// Deterministic SHA-256 over `schema_version` and canonically path-sorted `entries`.
-pub fn compute_plan_sha256(entries: &[PlanEntry], schema_version: u32) -> String {
+/// Deterministic SHA-256 over `schema_version`, `mode_hint`, and canonically path-sorted `entries`.
+pub fn compute_plan_sha256_for_mode(
+    entries: &[PlanEntry],
+    schema_version: u32,
+    mode_hint: CleanupMode,
+) -> String {
     let mut sorted: Vec<&PlanEntry> = entries.iter().collect();
     sorted.sort_by(|a, b| {
         normalize_for_comparison(&a.path)
@@ -166,8 +173,39 @@ pub fn compute_plan_sha256(entries: &[PlanEntry], schema_version: u32) -> String
 
     let mut hasher = Sha256::new();
     hasher.update(schema_version.to_le_bytes());
-    if let Ok(json) = serde_json::to_vec(&sorted) {
-        hasher.update(&json);
+    if mode_hint == CleanupMode::FastPurge {
+        hasher.update(b"mode:fast_purge\0");
+    }
+    match serde_json::to_vec(&sorted) {
+        Ok(json) => hasher.update(&json),
+        Err(_) => {
+            // Deterministic fallback when an entry contains non-UTF-8 OsStr path bytes so
+            // hashing never silently collapses to the empty-entries digest.
+            hasher.update(b"raw_fallback\0");
+            for entry in &sorted {
+                let path_bytes = entry.path.as_os_str().as_encoded_bytes();
+                hasher.update((path_bytes.len() as u64).to_le_bytes());
+                hasher.update(path_bytes);
+                if let Some(ref root) = entry.project_root {
+                    let root_bytes = root.as_os_str().as_encoded_bytes();
+                    hasher.update((root_bytes.len() as u64).to_le_bytes());
+                    hasher.update(root_bytes);
+                } else {
+                    hasher.update(0u64.to_le_bytes());
+                }
+                hasher.update(entry.rule_id.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(entry.anchor_proof.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(entry.expected_reclaimable_bytes.to_le_bytes());
+                hasher.update(entry.root_mtime_nanos.to_le_bytes());
+                if let Some((a, b, c)) = entry.root_file_id {
+                    hasher.update(a.to_le_bytes());
+                    hasher.update(b.to_le_bytes());
+                    hasher.update(c.to_le_bytes());
+                }
+            }
+        }
     }
     let digest = hasher.finalize();
     let mut out = String::with_capacity(64);
@@ -175,6 +213,12 @@ pub fn compute_plan_sha256(entries: &[PlanEntry], schema_version: u32) -> String
         out.push_str(&format!("{:02x}", b));
     }
     out
+}
+
+/// Deterministic SHA-256 over `schema_version` and canonically path-sorted `entries`
+/// (for default `CleanupMode::RecycleBin` plans).
+pub fn compute_plan_sha256(entries: &[PlanEntry], schema_version: u32) -> String {
+    compute_plan_sha256_for_mode(entries, schema_version, CleanupMode::RecycleBin)
 }
 
 /// Build a cryptographically signed dry-run plan manifest from scanned candidates.
@@ -263,7 +307,7 @@ pub fn build_dry_run_plan(
     let total_expected_reclaimable_bytes = entries.iter().fold(0u64, |acc, e| {
         acc.saturating_add(e.expected_reclaimable_bytes)
     });
-    let plan_sha256 = compute_plan_sha256(&entries, PLAN_SCHEMA_VERSION);
+    let plan_sha256 = compute_plan_sha256_for_mode(&entries, PLAN_SCHEMA_VERSION, mode_hint);
 
     Ok(CleanupPlan {
         schema_version: PLAN_SCHEMA_VERSION,
@@ -405,7 +449,7 @@ pub fn load_and_verify_plan_file(plan_path: &Path) -> Result<CleanupPlan, Engine
         )));
     }
 
-    let actual = compute_plan_sha256(&plan.entries, plan.schema_version);
+    let actual = compute_plan_sha256_for_mode(&plan.entries, plan.schema_version, plan.mode_hint);
     if actual != plan.plan_sha256.to_ascii_lowercase() {
         return Err(EngineError::InvalidPlanHash {
             expected: plan.plan_sha256,
@@ -441,7 +485,7 @@ pub fn verify_plan_integrity(
         )));
     }
 
-    let actual = compute_plan_sha256(&plan.entries, plan.schema_version);
+    let actual = compute_plan_sha256_for_mode(&plan.entries, plan.schema_version, plan.mode_hint);
     if actual != plan.plan_sha256.to_ascii_lowercase() {
         return Err(EngineError::InvalidPlanHash {
             expected: plan.plan_sha256.clone(),
@@ -456,6 +500,7 @@ pub fn verify_plan_integrity(
             warn
         )));
     }
+    let resolved_keep_list = ResolvedKeepList::from_keep_list(&keep_list);
 
     for entry in &plan.entries {
         validate_path_not_blocked(&entry.path)?;
@@ -499,7 +544,7 @@ pub fn verify_plan_integrity(
             _ => {}
         }
 
-        check_entry_not_pinned(entry, &keep_list)?;
+        check_entry_not_pinned(entry, &resolved_keep_list)?;
     }
 
     let entry_paths: Vec<&Path> = plan.entries.iter().map(|e| e.path.as_path()).collect();
@@ -589,8 +634,26 @@ fn write_receipts(receipt: &mut CleanupReceipt, data_dir: Option<&Path>) {
         .map(PathBuf::from)
         .unwrap_or_else(portable_data_dir)
         .join("receipts");
-    let json_path = base_dir.join(format!("{}.json", receipt.receipt_id));
-    let md_path = base_dir.join(format!("{}.md", receipt.receipt_id));
+    // Avoid overwriting an existing receipt written within the same UTC second.
+    let base_id = receipt.receipt_id.clone();
+    let mut chosen_id = base_id.clone();
+    let mut json_path = base_dir.join(format!("{}.json", chosen_id));
+    let mut md_path = base_dir.join(format!("{}.md", chosen_id));
+    if fs::symlink_metadata(&json_path).is_ok() || fs::symlink_metadata(&md_path).is_ok() {
+        for n in 1..=9999u32 {
+            let cand_id = format!("{}-{}", base_id, n);
+            let cand_json = base_dir.join(format!("{}.json", cand_id));
+            let cand_md = base_dir.join(format!("{}.md", cand_id));
+            if fs::symlink_metadata(&cand_json).is_err() && fs::symlink_metadata(&cand_md).is_err()
+            {
+                chosen_id = cand_id;
+                json_path = cand_json;
+                md_path = cand_md;
+                break;
+            }
+        }
+    }
+    receipt.receipt_id = chosen_id;
 
     if let Ok(json_bytes) = serde_json::to_vec_pretty(receipt) {
         if atomic_write_file(&json_path, &json_bytes).is_ok() {
@@ -622,6 +685,10 @@ pub fn execute_cleanup_plan<F: Fn(usize, usize, &Path) + Send + Sync>(
     }
 
     verify_plan_integrity(plan, require_safe_stale_only, data_dir)?;
+
+    let plan_created_epoch = chrono::DateTime::parse_from_rfc3339(&plan.created_at_utc)
+        .ok()
+        .map(|dt| dt.timestamp());
 
     let start = Instant::now();
     let total = plan.entries.len();
@@ -669,7 +736,8 @@ pub fn execute_cleanup_plan<F: Fn(usize, usize, &Path) + Send + Sync>(
             });
             continue;
         }
-        if let Err(pin_err) = check_entry_not_pinned(entry, &live_keep) {
+        let resolved_live_keep = ResolvedKeepList::from_keep_list(&live_keep);
+        if let Err(pin_err) = check_entry_not_pinned(entry, &resolved_live_keep) {
             failed_count += 1;
             results.push(EntryResult {
                 path: entry.path.clone(),
@@ -680,6 +748,49 @@ pub fn execute_cleanup_plan<F: Fn(usize, usize, &Path) + Send + Sync>(
                 message: format!("rejected before execution: {}", pin_err),
             });
             continue;
+        }
+
+        // Re-check Active-Project Shield right before deletion: lockfiles and post-plan edits.
+        let ecosystem = buildreap_core::builtin_rules()
+            .iter()
+            .find(|r| r.id == entry.rule_id)
+            .map(|r| r.ecosystem)
+            .unwrap_or("");
+        if let Some(lock_reason) = buildreap_core::probe_candidate_locks(&entry.path, ecosystem) {
+            failed_count += 1;
+            results.push(EntryResult {
+                path: entry.path.clone(),
+                succeeded: false,
+                skipped_or_rejected: true,
+                bytes_reclaimed_estimate: 0,
+                files_removed: 0,
+                message: format!(
+                    "rejected before execution: active build lock detected ({})",
+                    lock_reason
+                ),
+            });
+            continue;
+        }
+        if require_safe_stale_only {
+            if let (Some(ref root), Some(plan_ts)) = (&entry.project_root, plan_created_epoch) {
+                let (activity_secs, activity_src) =
+                    buildreap_core::compute_project_activity_epoch_secs(root);
+                if activity_secs > plan_ts {
+                    failed_count += 1;
+                    results.push(EntryResult {
+                        path: entry.path.clone(),
+                        succeeded: false,
+                        skipped_or_rejected: true,
+                        bytes_reclaimed_estimate: 0,
+                        files_removed: 0,
+                        message: format!(
+                            "rejected before execution: project became active after plan creation via {}",
+                            activity_src
+                        ),
+                    });
+                    continue;
+                }
+            }
         }
 
         let exec_res = match mode {

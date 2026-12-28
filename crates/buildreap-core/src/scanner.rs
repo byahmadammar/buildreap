@@ -480,11 +480,11 @@ fn scan_dir_recursive<F: Fn(ScanProgress) + Send + Sync>(
             if collect_subdirs {
                 subdirs.push((dir.join(&fname), false));
             }
-        } else if meta.is_file() {
-            if is_project_root_manifest_file(&name_str) {
+        } else if check_gguf && meta.is_file() {
+            if !has_git_or_project_manifest && is_project_root_manifest_file(&name_str) {
                 has_git_or_project_manifest = true;
             }
-            if check_gguf && has_gguf_ext(&name_str) {
+            if has_gguf_ext(&name_str) {
                 direct_gguf_files.push(name_str.into_owned());
             }
         }
@@ -568,43 +568,48 @@ fn is_dir_like_reparse_meta(meta: &std::fs::Metadata) -> bool {
     }
 }
 
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 fn is_project_root_manifest_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "cargo.toml"
-            | "package.json"
-            | "pyproject.toml"
-            | "go.mod"
-            | "pom.xml"
-            | "build.gradle"
-            | "build.gradle.kts"
-            | "cmakelists.txt"
-            | "composer.json"
-            | "gemfile"
-            | "mix.exs"
-            | "build.zig"
-            | "pubspec.yaml"
-            | "project.godot"
-    ) || lower.ends_with(".sln")
-        || lower.ends_with(".csproj")
-        || lower.ends_with(".fsproj")
-        || lower.ends_with(".vbproj")
-        || lower.ends_with(".uproject")
+    const EXACT_MANIFESTS: &[&str] = &[
+        "cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "go.mod",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "cmakelists.txt",
+        "composer.json",
+        "gemfile",
+        "mix.exs",
+        "build.zig",
+        "pubspec.yaml",
+        "project.godot",
+    ];
+    EXACT_MANIFESTS.iter().any(|m| name.eq_ignore_ascii_case(m))
+        || ends_with_ignore_ascii_case(name, ".sln")
+        || ends_with_ignore_ascii_case(name, ".csproj")
+        || ends_with_ignore_ascii_case(name, ".fsproj")
+        || ends_with_ignore_ascii_case(name, ".vbproj")
+        || ends_with_ignore_ascii_case(name, ".uproject")
 }
 
 fn should_skip_dir_name(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        ".git"
-            | "$recycle.bin"
-            | "system volume information"
-            | "windows"
-            | "program files"
-            | "program files (x86)"
-            | "perflogs"
-            | "recovery"
-    )
+    const SKIP_DIRS: &[&str] = &[
+        ".git",
+        "$recycle.bin",
+        "system volume information",
+        "windows",
+        "program files",
+        "program files (x86)",
+        "perflogs",
+        "recovery",
+    ];
+    SKIP_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d))
 }
 
 fn format_project_label(dir: &Path, project_root: Option<&Path>, fallback: &str) -> String {

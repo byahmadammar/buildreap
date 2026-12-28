@@ -1,11 +1,13 @@
 mod ai_bloat;
 mod disk_usage;
 pub mod model;
+pub mod redact;
 mod rules;
 mod scanner;
 mod shield;
 
 pub use model::*;
+pub use shield::{compute_project_activity_epoch_secs, probe_candidate_locks};
 
 use std::path::{Path, PathBuf};
 
@@ -64,35 +66,101 @@ pub fn parse_age_duration(spec: &str) -> Result<u64, String> {
     if trimmed.is_empty() {
         return Err("invalid duration '': empty string".to_string());
     }
-    // Support compact unit suffixes explicitly (w, d, h, m, s) and fall back to humantime.
-    if let Some((num_part, unit_part)) = split_compact_duration(trimmed) {
-        if let Ok(value) = num_part.parse::<u64>() {
-            let mult = match unit_part {
-                "w" | "W" => Some(7 * 86_400u64),
-                "d" | "D" => Some(86_400u64),
-                "h" | "H" => Some(3_600u64),
-                "m" | "M" => Some(60u64),
-                "s" | "S" => Some(1u64),
-                _ => None,
-            };
-            if let Some(m) = mult {
-                return value
-                    .checked_mul(m)
-                    .ok_or_else(|| format!("duration overflow: '{}'", spec));
-            }
-        }
-    }
-    humantime::parse_duration(trimmed)
-        .map(|d| d.as_secs())
-        .map_err(|e| format!("invalid duration '{}': {}", spec, e))
-}
+    // Support compact single-token suffixes (w, d, h, m, s) and compound/verbose human durations
+    // (e.g. "2w 3d", "1 day 12 hours", "30 mins", "1y") without relying on unmaintained crates.
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut total_secs: u64 = 0;
+    let mut total_nanos: u128 = 0;
+    let mut parsed_any = false;
 
-fn split_compact_duration(s: &str) -> Option<(&str, &str)> {
-    let idx = s.find(|c: char| !c.is_ascii_digit())?;
-    if idx == 0 {
-        return None;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+
+        let num_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == num_start {
+            return Err(format!(
+                "invalid duration '{}': expected number at offset {}",
+                spec, i
+            ));
+        }
+        let value = trimmed[num_start..i]
+            .parse::<u64>()
+            .map_err(|_| format!("duration overflow: '{}'", spec))?;
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let unit_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == unit_start {
+            return Err(format!(
+                "invalid duration '{}': missing unit after {}",
+                spec, value
+            ));
+        }
+        let unit = &trimmed[unit_start..i];
+        let unit_lower = unit.to_ascii_lowercase();
+
+        let sec_mult = match unit_lower.as_str() {
+            "y" | "yr" | "yrs" | "year" | "years" => Some(31_557_600u64),
+            "mo" | "month" | "months" => Some(2_630_016u64),
+            "w" | "wk" | "wks" | "week" | "weeks" => Some(7 * 86_400u64),
+            "d" | "day" | "days" => Some(86_400u64),
+            "h" | "hr" | "hrs" | "hour" | "hours" => Some(3_600u64),
+            "m" | "min" | "mins" | "minute" | "minutes" => Some(60u64),
+            "s" | "sec" | "secs" | "second" | "seconds" => Some(1u64),
+            _ => None,
+        };
+
+        if let Some(m) = sec_mult {
+            let term = value
+                .checked_mul(m)
+                .ok_or_else(|| format!("duration overflow: '{}'", spec))?;
+            total_secs = total_secs
+                .checked_add(term)
+                .ok_or_else(|| format!("duration overflow: '{}'", spec))?;
+        } else {
+            let nano_mult: u128 = match unit_lower.as_str() {
+                "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => 1_000_000,
+                "us" | "usec" | "usecs" | "µs" | "μs" | "microsecond" | "microseconds" => 1_000,
+                "ns" | "nsec" | "nsecs" | "nanosecond" | "nanoseconds" => 1,
+                _ => {
+                    return Err(format!(
+                        "invalid duration '{}': unknown unit '{}'",
+                        spec, unit
+                    ));
+                }
+            };
+            let nanos = (u128::from(value))
+                .checked_mul(nano_mult)
+                .ok_or_else(|| format!("duration overflow: '{}'", spec))?;
+            total_nanos = total_nanos
+                .checked_add(nanos)
+                .ok_or_else(|| format!("duration overflow: '{}'", spec))?;
+        }
+        parsed_any = true;
     }
-    Some((&s[..idx], &s[idx..]))
+
+    if !parsed_any {
+        return Err(format!("invalid duration '{}'", spec));
+    }
+
+    let extra_secs = u64::try_from(total_nanos / 1_000_000_000)
+        .map_err(|_| format!("duration overflow: '{}'", spec))?;
+    total_secs
+        .checked_add(extra_secs)
+        .ok_or_else(|| format!("duration overflow: '{}'", spec))
 }
 
 pub fn query_drive_space(path: &Path) -> Option<DriveSpaceInfo> {
@@ -146,6 +214,23 @@ mod tests {
         assert_eq!(parse_age_duration("45s").unwrap(), 45);
         assert!(parse_age_duration("").is_err());
         assert!(parse_age_duration("abc").is_err());
+    }
+
+    #[test]
+    fn parse_age_duration_supports_compound_verbose_and_rejects_overflow() {
+        assert_eq!(parse_age_duration("1w 2d 3h 4m 5s").unwrap(), 788_645);
+        assert_eq!(
+            parse_age_duration("2 days 12 hours").unwrap(),
+            2 * 86_400 + 12 * 3_600
+        );
+        assert_eq!(parse_age_duration("1 year").unwrap(), 31_557_600);
+        assert_eq!(parse_age_duration("1 month").unwrap(), 2_630_016);
+        assert_eq!(parse_age_duration("1500ms").unwrap(), 1);
+        assert_eq!(parse_age_duration("500ms").unwrap(), 0);
+        assert!(parse_age_duration("14").is_err());
+        assert!(parse_age_duration("10lightyears").is_err());
+        assert!(parse_age_duration("99999999999999999999d").is_err());
+        assert!(parse_age_duration("18446744073709551615d").is_err());
     }
 
     #[test]
@@ -859,6 +944,41 @@ mod tests {
             report.items.is_empty(),
             "directories masquerading as manifest file anchors must not match: {:?}",
             report.items
+        );
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark; run with `cargo test -p buildreap-core --release perf_benchmark_workspace_scan -- --ignored --nocapture`"]
+    fn perf_benchmark_workspace_scan() {
+        use std::time::Instant;
+
+        let tmp = tempdir().unwrap();
+        // 100 synthetic source directories x 40 files = 4,000 files (non-artifact dirs).
+        for d in 0..100usize {
+            let src_dir = tmp.path().join(format!("repo_{d:03}")).join("src");
+            fs::create_dir_all(&src_dir).unwrap();
+            for f in 0..40usize {
+                fs::write(src_dir.join(format!("module_{f:02}.rs")), b"// src").unwrap();
+            }
+        }
+
+        let opts = ScanOptions {
+            roots: vec![tmp.path().to_path_buf()],
+            min_age_secs: 0,
+            include_ai_caches: false,
+            include_global_caches: false,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(6),
+        };
+        let t0 = Instant::now();
+        let report = scan(&opts);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(report.items.is_empty());
+        assert!(report.dirs_visited >= 200);
+        println!(
+            "BENCH buildreap scan_4k_files={elapsed_ms:.2}ms dirs={}",
+            report.dirs_visited
         );
     }
 }

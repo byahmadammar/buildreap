@@ -4,6 +4,21 @@ All notable changes to **BuildReap** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Shareable path redaction** across `buildreap scan` JSON/CSV/table/HTML output and `buildreap doctor --redact-paths`.
+- **CycloneDX SBOM**, Dependabot updates, and SHA-pinned GitHub Actions in CI.
+
+### Changed
+- Dry-run plan SHA-256 now binds `mode_hint`, so escalating Recycle Bin plans to Fast Purge without re-signing fails closed.
+- Removed unmaintained `humantime` in favor of a checked in-tree duration parser.
+
+### Fixed
+- Keep-list mutations refuse to overwrite a corrupt or unreadable `keep_list.json`.
+- Atomic writes use exclusive temp files, `sync_all`, and cleanup of orphan temps.
+- Execution re-checks active-project locks and post-plan source edits before deletion.
+
 ## [1.1.0] - 2026-12-24
 
 ### Added
