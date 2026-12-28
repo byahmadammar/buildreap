@@ -25,14 +25,14 @@ clap = { version = "4.6", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 rayon = "1.12"
-sha2 = "0.10"
+sha2 = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 crossterm = "0.29"
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu_no_default_features"] }
 egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
-wgpu = { version = "30", default-features = false, features = ["std", "dx12", "wgsl"] }
-windows-sys = { version = "0.59", features = [
+wgpu = { version = "31", default-features = false, features = ["std", "dx12", "wgsl"] }
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
