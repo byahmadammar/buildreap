@@ -1350,6 +1350,65 @@ mod tests {
         assert!(verify_non_project_rule_target(&real_agent, "ai-agent-scratch-cache").is_ok());
     }
 
+    #[test]
+    fn appdata_local_temp_descendants_never_falsely_anchor_ai_caches() {
+        let tmp = tempdir().unwrap();
+        let appdata_local = tmp.path().join("AppData").join("Local");
+
+        // Nested under AppData/Local/Temp — must NOT inherit AppData cache ancestry!
+        let temp_job = appdata_local.join("Temp").join("job1");
+        let temp_whisper = temp_job.join("Research").join("whisper");
+        fs::create_dir_all(&temp_whisper).unwrap();
+        fs::write(temp_whisper.join("best.pt"), vec![1u8; 2048]).unwrap();
+
+        let temp_agent = temp_job.join("Projects").join("antigravity").join("tmp");
+        fs::create_dir_all(&temp_agent).unwrap();
+        fs::write(temp_agent.join("fixture.json"), b"{}").unwrap();
+
+        let temp_lms = temp_job.join("lm-studio").join("decoy-GGUF");
+        fs::create_dir_all(&temp_lms).unwrap();
+        fs::write(temp_lms.join("decoy.gguf"), vec![1u8; 1024]).unwrap();
+
+        // Direct children of AppData/Local — MUST anchor legitimately!
+        let direct_whisper = appdata_local.join("whisper");
+        fs::create_dir_all(&direct_whisper).unwrap();
+        fs::write(direct_whisper.join("small.pt"), vec![2u8; 2048]).unwrap();
+
+        let direct_agent = appdata_local.join("claude-code").join("cache");
+        fs::create_dir_all(&direct_agent).unwrap();
+        fs::write(direct_agent.join("index.json"), b"{}").unwrap();
+
+        let direct_lms = appdata_local
+            .join("LM Studio")
+            .join("models")
+            .join("org")
+            .join("model-GGUF");
+        fs::create_dir_all(&direct_lms).unwrap();
+        fs::write(direct_lms.join("model.gguf"), vec![2u8; 1024]).unwrap();
+
+        let report = scan(&ScanOptions {
+            roots: vec![appdata_local],
+            min_age_secs: 0,
+            include_ai_caches: true,
+            include_global_caches: true,
+            include_recent_as_review: true,
+            pinned_keep_paths: Vec::new(),
+            max_depth: Some(10),
+        });
+
+        let paths: Vec<&Path> = report.items.iter().map(|i| i.path.as_path()).collect();
+        assert!(!paths.contains(&temp_whisper.as_path()));
+        assert!(!paths.contains(&temp_agent.as_path()));
+        assert!(paths.contains(&direct_whisper.as_path()));
+        assert!(paths.contains(&direct_agent.as_path()));
+
+        let decoy = report.items.iter().find(|i| i.path == temp_lms).unwrap();
+        assert_eq!(decoy.ecosystem, "Local GGUF");
+
+        let real_lms = report.items.iter().find(|i| i.path == direct_lms).unwrap();
+        assert_eq!(real_lms.ecosystem, "LM Studio");
+    }
+
     #[cfg(unix)]
     #[test]
     fn reparse_scan_roots_warn_and_skip_protected_or_direct_cache_targets() {

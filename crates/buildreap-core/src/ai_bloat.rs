@@ -120,57 +120,78 @@ fn is_dir_non_reparse(path: &Path) -> bool {
     std::fs::symlink_metadata(win_fs_path(path)).is_ok_and(|m| !meta_is_reparse(&m) && m.is_dir())
 }
 
-/// Returns `true` if `dir` has a strict `.cache`, `AppData`, macOS `Library/Caches`,
-/// or `XDG_CACHE_HOME`/`LOCALAPPDATA`/`APPDATA` ancestor above it.
-/// Prevents false-positive data loss on user research/source folders like
-/// `D:\Research\whisper\best.pt` or `D:\code\my-ml\torch\kernels`.
-fn has_strict_cache_or_appdata_ancestry(dir: &Path, env_overrides: &CacheEnvOverrides) -> bool {
-    if CacheEnvOverrides::is_ancestor_of(&env_overrides.xdg_cache_home, dir)
-        || CacheEnvOverrides::is_ancestor_of(&env_overrides.local_appdata, dir)
-        || CacheEnvOverrides::is_ancestor_of(&env_overrides.roaming_appdata, dir)
+/// Returns `true` if `dir` itself is a recognized OS/user cache root:
+/// `.cache`, `XDG_CACHE_HOME`, `Library/Caches`, `LOCALAPPDATA`, `APPDATA`,
+/// `AppData/Local`, `AppData/Roaming`, or `cache` directly under an AppData root.
+///
+/// Checking the immediate cache root (rather than arbitrary ancestor depth) prevents
+/// false positives on unrelated directories nested under `AppData\Local\Temp` or
+/// `AppData\Local\Programs` on Windows (e.g. `AppData\Local\Temp\...\Research\whisper`).
+fn is_cache_root(dir: &Path, env_overrides: &CacheEnvOverrides) -> bool {
+    if CacheEnvOverrides::matches(&env_overrides.xdg_cache_home, dir)
+        || CacheEnvOverrides::matches(&env_overrides.local_appdata, dir)
+        || CacheEnvOverrides::matches(&env_overrides.roaming_appdata, dir)
     {
         return true;
     }
 
-    if let Some(parent) = dir.parent() {
-        for anc in parent.ancestors() {
-            let Some(seg) = anc.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if seg.eq_ignore_ascii_case(".cache") || seg.eq_ignore_ascii_case("appdata") {
-                return true;
-            }
-            if seg.eq_ignore_ascii_case("caches")
-                && anc
+    let Some(seg) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if seg.eq_ignore_ascii_case(".cache") {
+        return true;
+    }
+    let parent = dir.parent();
+    let parent_seg = parent.and_then(|p| p.file_name()).and_then(|n| n.to_str());
+    if seg.eq_ignore_ascii_case("caches")
+        && parent_seg.is_some_and(|p| p.eq_ignore_ascii_case("library"))
+    {
+        return true;
+    }
+    if (seg.eq_ignore_ascii_case("local") || seg.eq_ignore_ascii_case("roaming"))
+        && parent_seg.is_some_and(|p| p.eq_ignore_ascii_case("appdata"))
+    {
+        return true;
+    }
+    if seg.eq_ignore_ascii_case("cache")
+        && parent.is_some_and(|p| {
+            CacheEnvOverrides::matches(&env_overrides.local_appdata, p)
+                || CacheEnvOverrides::matches(&env_overrides.roaming_appdata, p)
+                || (p.file_name().and_then(|n| n.to_str()).is_some_and(|s| {
+                    s.eq_ignore_ascii_case("local") || s.eq_ignore_ascii_case("roaming")
+                }) && p
                     .parent()
-                    .and_then(|p| p.file_name())
+                    .and_then(|gp| gp.file_name())
                     .and_then(|n| n.to_str())
-                    .is_some_and(|p| p.eq_ignore_ascii_case("library"))
-            {
-                return true;
-            }
-        }
+                    .is_some_and(|s| s.eq_ignore_ascii_case("appdata")))
+        })
+    {
+        return true;
     }
     false
 }
 
 /// Verify that an AI coding agent `cache`/`tmp`/`browser_sandbox` directory genuinely resides
-/// inside `.cache`, `AppData`, `XDG_CACHE_HOME`, or a dot-directory (`.claude`, `.cursor`,
-/// `.codex`, `.gemini`) directly under a user home profile — never inside an arbitrary repo!
+/// directly inside `.cache`, `AppData/{Local,Roaming}`, `Library/Caches`, `XDG_CACHE_HOME`,
+/// or a dot-directory (`.claude`, `.cursor`, `.codex`, `.gemini`) directly under a user home
+/// profile — never inside an arbitrary repo or `AppData\Local\Temp` subdir!
 fn has_agent_cache_ancestry(
     dir: &Path,
     parent_lower: &str,
     env_overrides: &CacheEnvOverrides,
 ) -> bool {
-    if has_strict_cache_or_appdata_ancestry(dir, env_overrides) {
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    if parent
+        .parent()
+        .is_some_and(|gp| is_cache_root(gp, env_overrides))
+    {
         return true;
     }
 
     // Also allow `~/.claude/cache`, `~/.cursor/cache`, `~/.codex/tmp`, `~/.gemini/antigravity/tmp`
     // when anchored under a dot-directory directly inside the user's home directory or `Users/<user>`.
-    let Some(parent) = dir.parent() else {
-        return false;
-    };
     let dot_holder = if parent_lower.starts_with('.') {
         Some(parent)
     } else {
@@ -423,12 +444,21 @@ fn try_match_ai_or_global_cache_inner(
         }
     }
 
-    // 3. PyTorch / Whisper / Sentence-Transformers caches — STRICTLY anchored under
-    // `.cache`, `AppData`, `Library/Caches`, `XDG_CACHE_HOME`, or `TORCH_HOME`!
+    // 3. PyTorch / Whisper / Sentence-Transformers caches — STRICTLY anchored directly under
+    // `.cache`, `AppData/{Local,Roaming}`, `Library/Caches`, `XDG_CACHE_HOME`, or `TORCH_HOME`!
+    let has_pytorch_whisper_anchor = dir.parent().is_some_and(|p| {
+        is_cache_root(p, env_overrides)
+            || (name_lower == "sentence_transformers"
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|s| {
+                    s.eq_ignore_ascii_case("huggingface") || s.eq_ignore_ascii_case("torch")
+                })
+                && p.parent()
+                    .is_some_and(|gp| is_cache_root(gp, env_overrides)))
+    });
     if matches!(
         name_lower.as_str(),
         "torch" | "whisper" | "sentence_transformers"
-    ) && (has_strict_cache_or_appdata_ancestry(dir, env_overrides)
+    ) && (has_pytorch_whisper_anchor
         || (name_lower == "torch" && CacheEnvOverrides::matches(&env_overrides.torch_home, dir)))
     {
         let marker = if name_lower == "torch" {
@@ -944,14 +974,17 @@ fn is_lm_studio_anchored(dir: &Path, env_overrides: &CacheEnvOverrides) -> bool 
     }) {
         return true;
     }
-    let has_lms_segment = dir.ancestors().any(|anc| {
-        anc.file_name().and_then(|n| n.to_str()).is_some_and(|seg| {
+    dir.ancestors().any(|anc| {
+        let is_lms_seg = anc.file_name().and_then(|n| n.to_str()).is_some_and(|seg| {
             seg.eq_ignore_ascii_case("lm-studio")
                 || seg.eq_ignore_ascii_case("lmstudio")
                 || seg.eq_ignore_ascii_case("lm studio")
-        })
-    });
-    has_lms_segment && has_strict_cache_or_appdata_ancestry(dir, env_overrides)
+        });
+        is_lms_seg
+            && anc
+                .parent()
+                .is_some_and(|p| is_cache_root(p, env_overrides))
+    })
 }
 
 fn build_ollama_store_items(
