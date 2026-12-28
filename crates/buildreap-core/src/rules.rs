@@ -926,7 +926,7 @@ static RULES: &[RuleDescriptor] = &[
         display_name: "Stale AI agent cache/sandbox",
         category: ArtifactCategory::AiModelCache,
         target_dir_names: &["cache", "tmp", "browser_sandbox"],
-        required_anchors: &["claude-code", ".claude", ".cursor", ".codex"],
+        required_anchors: &["claude-code", ".claude", ".cursor", ".codex", "antigravity"],
         internal_markers: &["*.json", "*.log", "tmp", "cache", "Default"],
         default_rebuild_hint: "Recreated automatically by agent runtime",
     },
@@ -1253,3 +1253,31 @@ pub fn match_project_rule_anchor_only(
 }
 
 pub struct PathBufHolder(pub std::path::PathBuf);
+
+/// Verify on disk that `dir` is a non-reparse directory inside a non-reparse project directory
+/// that strictly satisfies a built-in `ProjectArtifact` rule (both sibling/parent manifest
+/// anchor AND internal tool signature marker).
+pub fn matches_verified_project_artifact(dir: &Path) -> bool {
+    let Some(dir_name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_known_project_target_dir(dir_name) {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(win_fs_path(dir)) else {
+        return false;
+    };
+    if meta_is_reparse(&meta) || !meta.is_dir() {
+        return false;
+    }
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    let Ok(pmeta) = std::fs::symlink_metadata(win_fs_path(parent)) else {
+        return false;
+    };
+    if meta_is_reparse(&pmeta) || !pmeta.is_dir() {
+        return false;
+    }
+    match_project_rule(dir, dir_name).is_some()
+}

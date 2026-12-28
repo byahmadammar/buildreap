@@ -1,9 +1,9 @@
-use crate::disk_usage::{measure_files, measure_path, meta_is_reparse};
+use crate::disk_usage::{measure_files, measure_path, meta_is_reparse, win_fs_path};
 use crate::model::{ArtifactCategory, CandidateItem, SafetyClass, ScanOptions};
-use crate::rules::find_matching_marker;
+use crate::rules::{builtin_rules, find_matching_marker};
 use crate::shield::{
     classify_candidate_with_norm_pins, compute_last_active_epoch_secs, normalize_path_for_match,
-    ActiveProcessSnapshot,
+    path_starts_with_norm, ActiveProcessSnapshot,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -16,6 +16,13 @@ use std::sync::OnceLock;
 pub struct CacheEnvOverrides {
     hf_home: Option<String>,
     ollama_models: Option<String>,
+    torch_home: Option<String>,
+    lms_home: Option<String>,
+    lm_studio_models: Option<String>,
+    xdg_cache_home: Option<String>,
+    user_home: Option<String>,
+    local_appdata: Option<String>,
+    roaming_appdata: Option<String>,
     uv_cache_dir: Option<String>,
     pip_cache_dir: Option<String>,
     npm_config_cache: Option<String>,
@@ -38,6 +45,13 @@ impl CacheEnvOverrides {
         }
         let hf_home = read_norm("HF_HOME");
         let ollama_models = read_norm("OLLAMA_MODELS");
+        let torch_home = read_norm("TORCH_HOME");
+        let lms_home = read_norm("LMS_HOME");
+        let lm_studio_models = read_norm("LM_STUDIO_MODELS");
+        let xdg_cache_home = read_norm("XDG_CACHE_HOME");
+        let user_home = read_norm("USERPROFILE").or_else(|| read_norm("HOME"));
+        let local_appdata = read_norm("LOCALAPPDATA");
+        let roaming_appdata = read_norm("APPDATA");
         let uv_cache_dir = read_norm("UV_CACHE_DIR");
         let pip_cache_dir = read_norm("PIP_CACHE_DIR");
         let npm_config_cache = read_norm("NPM_CONFIG_CACHE");
@@ -48,6 +62,10 @@ impl CacheEnvOverrides {
         let gocache = read_norm("GOCACHE");
         let has_any = hf_home.is_some()
             || ollama_models.is_some()
+            || torch_home.is_some()
+            || lms_home.is_some()
+            || lm_studio_models.is_some()
+            || xdg_cache_home.is_some()
             || uv_cache_dir.is_some()
             || pip_cache_dir.is_some()
             || npm_config_cache.is_some()
@@ -59,6 +77,13 @@ impl CacheEnvOverrides {
         Self {
             hf_home,
             ollama_models,
+            torch_home,
+            lms_home,
+            lm_studio_models,
+            xdg_cache_home,
+            user_home,
+            local_appdata,
+            roaming_appdata,
             uv_cache_dir,
             pip_cache_dir,
             npm_config_cache,
@@ -82,10 +107,103 @@ impl CacheEnvOverrides {
                 .is_some_and(|p| normalize_path_for_match(p) == expected)
         })
     }
+
+    fn is_ancestor_of(opt: &Option<String>, dir: &Path) -> bool {
+        opt.as_deref().is_some_and(|anc| {
+            let norm = normalize_path_for_match(dir);
+            path_starts_with_norm(&norm, anc)
+        })
+    }
 }
 
 fn is_dir_non_reparse(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|m| !meta_is_reparse(&m) && m.is_dir())
+    std::fs::symlink_metadata(win_fs_path(path)).is_ok_and(|m| !meta_is_reparse(&m) && m.is_dir())
+}
+
+/// Returns `true` if `dir` has a strict `.cache`, `AppData`, macOS `Library/Caches`,
+/// or `XDG_CACHE_HOME`/`LOCALAPPDATA`/`APPDATA` ancestor above it.
+/// Prevents false-positive data loss on user research/source folders like
+/// `D:\Research\whisper\best.pt` or `D:\code\my-ml\torch\kernels`.
+fn has_strict_cache_or_appdata_ancestry(dir: &Path, env_overrides: &CacheEnvOverrides) -> bool {
+    if CacheEnvOverrides::is_ancestor_of(&env_overrides.xdg_cache_home, dir)
+        || CacheEnvOverrides::is_ancestor_of(&env_overrides.local_appdata, dir)
+        || CacheEnvOverrides::is_ancestor_of(&env_overrides.roaming_appdata, dir)
+    {
+        return true;
+    }
+
+    if let Some(parent) = dir.parent() {
+        for anc in parent.ancestors() {
+            let Some(seg) = anc.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if seg.eq_ignore_ascii_case(".cache") || seg.eq_ignore_ascii_case("appdata") {
+                return true;
+            }
+            if seg.eq_ignore_ascii_case("caches")
+                && anc
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|p| p.eq_ignore_ascii_case("library"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Verify that an AI coding agent `cache`/`tmp`/`browser_sandbox` directory genuinely resides
+/// inside `.cache`, `AppData`, `XDG_CACHE_HOME`, or a dot-directory (`.claude`, `.cursor`,
+/// `.codex`, `.gemini`) directly under a user home profile — never inside an arbitrary repo!
+fn has_agent_cache_ancestry(
+    dir: &Path,
+    parent_lower: &str,
+    env_overrides: &CacheEnvOverrides,
+) -> bool {
+    if has_strict_cache_or_appdata_ancestry(dir, env_overrides) {
+        return true;
+    }
+
+    // Also allow `~/.claude/cache`, `~/.cursor/cache`, `~/.codex/tmp`, `~/.gemini/antigravity/tmp`
+    // when anchored under a dot-directory directly inside the user's home directory or `Users/<user>`.
+    let Some(parent) = dir.parent() else {
+        return false;
+    };
+    let dot_holder = if parent_lower.starts_with('.') {
+        Some(parent)
+    } else {
+        parent.parent().filter(|gp| {
+            gp.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.starts_with('.'))
+        })
+    };
+    let Some(dot_dir) = dot_holder else {
+        return false;
+    };
+    let Some(profile_root) = dot_dir.parent() else {
+        return false;
+    };
+    if CacheEnvOverrides::matches(&env_overrides.user_home, profile_root) {
+        return true;
+    }
+    profile_root
+        .parent()
+        .and_then(|u| u.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|u| u.eq_ignore_ascii_case("users") || u.eq_ignore_ascii_case("home"))
+}
+
+/// Downloaded multi-GB AI model weights (`ai-huggingface-model`, `ai-ollama-models` store,
+/// `ai-lm-studio-gguf`) must default to `ReviewFirst` rather than auto-`SafeStale` because
+/// NTFS read access does not update `mtime` on actively used local models.
+fn downgrade_downloaded_model_weights_to_review(item: &mut CandidateItem, reason: &str) {
+    if item.safety == SafetyClass::SafeStale {
+        item.safety = SafetyClass::ReviewFirst;
+        item.safety_reason = reason.to_string();
+    }
 }
 
 fn could_be_ai_or_global_cache_name(name_lower: &str) -> bool {
@@ -126,8 +244,8 @@ fn could_be_ai_or_global_cache_name(name_lower: &str) -> bool {
 /// for `.gguf` files (handled by `scanner.rs` in its single `read_dir` pass via
 /// `build_gguf_candidate_from_names`).
 ///
-/// Returning `Some(Some(item))` means matched & emitted (do NOT recurse inside `dir`).
-/// Returning `Some(None)` means matched a recognized cache/AI dir that was excluded by
+/// Returning `Some(items)` (non-empty) means matched & emitted (do NOT recurse inside `dir`).
+/// Returning `Some(vec![])` means matched a recognized cache/AI dir that was excluded by
 /// options/age (still do NOT recurse inside `dir` to prevent mis-matching internal folders).
 /// Returning `None` means not an AI/global cache directory; continue walking normally.
 #[allow(clippy::too_many_arguments)]
@@ -139,7 +257,30 @@ pub fn try_match_ai_or_global_cache(
     pinned_keep_norm: &[String],
     env_overrides: &CacheEnvOverrides,
     opts: &ScanOptions,
-) -> Option<Option<CandidateItem>> {
+) -> Option<Vec<CandidateItem>> {
+    try_match_ai_or_global_cache_inner(
+        dir,
+        dir_name,
+        now_secs,
+        proc_snapshot,
+        pinned_keep_norm,
+        env_overrides,
+        opts,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_match_ai_or_global_cache_inner(
+    dir: &Path,
+    dir_name: &str,
+    now_secs: i64,
+    proc_snapshot: &OnceLock<ActiveProcessSnapshot>,
+    pinned_keep_norm: &[String],
+    env_overrides: &CacheEnvOverrides,
+    opts: &ScanOptions,
+    structural_verify_rule: Option<&str>,
+) -> Option<Vec<CandidateItem>> {
     let get_proc = || proc_snapshot.get_or_init(ActiveProcessSnapshot::capture);
     let name_lower = dir_name.to_ascii_lowercase();
     if !env_overrides.has_any && !could_be_ai_or_global_cache_name(&name_lower) {
@@ -153,6 +294,32 @@ pub fn try_match_ai_or_global_cache(
         .unwrap_or("")
         .to_ascii_lowercase();
 
+    let structural_match = |rule_id: &str| -> Vec<CandidateItem> {
+        vec![CandidateItem {
+            id: String::new(),
+            path: dir.to_path_buf(),
+            project_root: None,
+            anchor_proof: String::new(),
+            rule_id: rule_id.to_string(),
+            ecosystem: String::new(),
+            label: String::new(),
+            category: ArtifactCategory::AiModelCache,
+            safety: SafetyClass::ReviewFirst,
+            safety_reason: String::new(),
+            rebuild_command: String::new(),
+            logical_bytes: 0,
+            physical_bytes: 0,
+            reclaimable_bytes: 0,
+            shared_hardlink_bytes: 0,
+            file_count: 0,
+            hardlinked_files: 0,
+            last_active_epoch_secs: 0,
+            age_days: 0,
+            active_lock_detail: None,
+            is_reparse_root: false,
+        }]
+    };
+
     // 1. HuggingFace hub model/dataset/space cache: `models--<org>--<repo>`
     let is_hf_dir = name_lower.starts_with("models--")
         || name_lower.starts_with("datasets--")
@@ -163,11 +330,14 @@ pub fn try_match_ai_or_global_cache(
             || is_dir_non_reparse(&dir.join("refs")))
     {
         if !opts.include_ai_caches {
-            return Some(None);
+            return Some(Vec::new());
+        }
+        if structural_verify_rule.is_some() {
+            return Some(structural_match("ai-huggingface-model"));
         }
         let friendly = format_hf_friendly_name(dir_name);
         let proof = hf_proof(dir);
-        return Some(build_cache_item(
+        let mut maybe = build_cache_item(
             dir,
             "ai-huggingface-model",
             "HuggingFace",
@@ -179,7 +349,14 @@ pub fn try_match_ai_or_global_cache(
             get_proc(),
             pinned_keep_norm,
             opts,
-        ));
+        );
+        if let Some(ref mut item) = maybe {
+            downgrade_downloaded_model_weights_to_review(
+                item,
+                "Downloaded HuggingFace model/dataset weights default to ReviewFirst; confirm before deleting",
+            );
+        }
+        return Some(maybe.into_iter().collect());
     }
 
     // 1b. HuggingFace Xet chunk cache (`huggingface/xet` or `$HF_HOME/xet`)
@@ -189,21 +366,28 @@ pub fn try_match_ai_or_global_cache(
     {
         if let Some(m) = find_matching_marker(dir, &["chunk-cache", "staging", "logs"]) {
             if !opts.include_ai_caches {
-                return Some(None);
+                return Some(Vec::new());
             }
-            return Some(build_cache_item(
-                dir,
-                "ai-huggingface-xet",
-                "HuggingFace",
-                "HuggingFace Xet chunk cache".to_string(),
-                ArtifactCategory::AiModelCache,
-                format!("anchor: huggingface + marker: xet/{}", m),
-                "Re-downloaded automatically by huggingface_hub".to_string(),
-                now_secs,
-                get_proc(),
-                pinned_keep_norm,
-                opts,
-            ));
+            if structural_verify_rule.is_some() {
+                return Some(structural_match("ai-huggingface-xet"));
+            }
+            return Some(
+                build_cache_item(
+                    dir,
+                    "ai-huggingface-xet",
+                    "HuggingFace",
+                    "HuggingFace Xet chunk cache".to_string(),
+                    ArtifactCategory::AiModelCache,
+                    format!("anchor: huggingface + marker: xet/{}", m),
+                    "Re-downloaded automatically by huggingface_hub".to_string(),
+                    now_secs,
+                    get_proc(),
+                    pinned_keep_norm,
+                    opts,
+                )
+                .into_iter()
+                .collect(),
+            );
         }
     }
 
@@ -224,9 +408,12 @@ pub fn try_match_ai_or_global_cache(
             || CacheEnvOverrides::matches(&env_overrides.ollama_models, dir)
         {
             if !opts.include_ai_caches {
-                return Some(None);
+                return Some(Vec::new());
             }
-            return Some(build_ollama_store_item(
+            if structural_verify_rule.is_some() {
+                return Some(structural_match("ai-ollama-models"));
+            }
+            return Some(build_ollama_store_items(
                 dir,
                 now_secs,
                 get_proc(),
@@ -236,11 +423,14 @@ pub fn try_match_ai_or_global_cache(
         }
     }
 
-    // 3. PyTorch / Whisper / Sentence-Transformers caches
+    // 3. PyTorch / Whisper / Sentence-Transformers caches — STRICTLY anchored under
+    // `.cache`, `AppData`, `Library/Caches`, `XDG_CACHE_HOME`, or `TORCH_HOME`!
     if matches!(
         name_lower.as_str(),
         "torch" | "whisper" | "sentence_transformers"
-    ) {
+    ) && (has_strict_cache_or_appdata_ancestry(dir, env_overrides)
+        || (name_lower == "torch" && CacheEnvOverrides::matches(&env_overrides.torch_home, dir)))
+    {
         let marker = if name_lower == "torch" {
             find_matching_marker(dir, &["hub/checkpoints", "hub", "kernels"])
         } else if name_lower == "whisper" {
@@ -250,7 +440,10 @@ pub fn try_match_ai_or_global_cache(
         };
         if let Some(m) = marker {
             if !opts.include_ai_caches {
-                return Some(None);
+                return Some(Vec::new());
+            }
+            if structural_verify_rule.is_some() {
+                return Some(structural_match("ai-pytorch-whisper"));
             }
             let eco = if name_lower == "whisper" {
                 "Whisper"
@@ -260,51 +453,64 @@ pub fn try_match_ai_or_global_cache(
                 "PyTorch"
             };
             let label = format!("{} cache ({})", eco, dir_name);
-            let proof = format!("AI model cache marker: {}/{}", dir_name, m);
-            return Some(build_cache_item(
-                dir,
-                "ai-pytorch-whisper",
-                eco,
-                label,
-                ArtifactCategory::AiModelCache,
-                proof,
-                "Re-downloaded automatically on next model load".to_string(),
-                now_secs,
-                get_proc(),
-                pinned_keep_norm,
-                opts,
-            ));
+            let proof = format!("AI model cache marker: .cache/{}/{}", dir_name, m);
+            return Some(
+                build_cache_item(
+                    dir,
+                    "ai-pytorch-whisper",
+                    eco,
+                    label,
+                    ArtifactCategory::AiModelCache,
+                    proof,
+                    "Re-downloaded automatically on next model load".to_string(),
+                    now_secs,
+                    get_proc(),
+                    pinned_keep_norm,
+                    opts,
+                )
+                .into_iter()
+                .collect(),
+            );
         }
     }
 
-    // 4. Stale AI coding agent cache/sandbox subdirs (strictly cache/tmp/browser_sandbox only!)
+    // 4. Stale AI coding agent cache/sandbox subdirs — STRICTLY anchored under
+    // `.cache`, `AppData`, `XDG_CACHE_HOME`, or user home agent dot-directories!
     if matches!(name_lower.as_str(), "cache" | "tmp" | "browser_sandbox")
         && matches!(
             parent_lower.as_str(),
             "claude-code" | ".claude" | ".cursor" | ".codex" | "antigravity"
         )
+        && has_agent_cache_ancestry(dir, &parent_lower, env_overrides)
     {
         if !opts.include_ai_caches {
-            return Some(None);
+            return Some(Vec::new());
+        }
+        if structural_verify_rule.is_some() {
+            return Some(structural_match("ai-agent-scratch-cache"));
         }
         let label = format!("AI agent {} ({})", dir_name, parent_lower);
         let proof = format!(
-            "Explicit agent cache/sandbox dir: {}/{}",
+            "Anchored agent cache/sandbox dir: {}/{}",
             parent_lower, dir_name
         );
-        return Some(build_cache_item(
-            dir,
-            "ai-agent-scratch-cache",
-            "AI Agent",
-            label,
-            ArtifactCategory::AiModelCache,
-            proof,
-            "Recreated automatically by agent runtime".to_string(),
-            now_secs,
-            get_proc(),
-            pinned_keep_norm,
-            opts,
-        ));
+        return Some(
+            build_cache_item(
+                dir,
+                "ai-agent-scratch-cache",
+                "AI Agent",
+                label,
+                ArtifactCategory::AiModelCache,
+                proof,
+                "Recreated automatically by agent runtime".to_string(),
+                now_secs,
+                get_proc(),
+                pinned_keep_norm,
+                opts,
+            )
+            .into_iter()
+            .collect(),
+        );
     }
 
     // 5. Global package caches
@@ -312,21 +518,28 @@ pub fn try_match_ai_or_global_cache(
         match_global_package_cache(dir, &name_lower, &parent_lower, env_overrides)
     {
         if !opts.include_global_caches {
-            return Some(None);
+            return Some(Vec::new());
         }
-        return Some(build_cache_item(
-            dir,
-            rule_id,
-            ecosystem,
-            label.to_string(),
-            ArtifactCategory::GlobalPackageCache,
-            proof,
-            rebuild.to_string(),
-            now_secs,
-            get_proc(),
-            pinned_keep_norm,
-            opts,
-        ));
+        if structural_verify_rule.is_some() {
+            return Some(structural_match(rule_id));
+        }
+        return Some(
+            build_cache_item(
+                dir,
+                rule_id,
+                ecosystem,
+                label.to_string(),
+                ArtifactCategory::GlobalPackageCache,
+                proof,
+                rebuild.to_string(),
+                now_secs,
+                get_proc(),
+                pinned_keep_norm,
+                opts,
+            )
+            .into_iter()
+            .collect(),
+        );
     }
 
     None
@@ -335,9 +548,8 @@ pub fn try_match_ai_or_global_cache(
 /// Build an LM Studio or standalone Local GGUF candidate from direct `.gguf` filenames
 /// already collected during `scanner.rs`'s single `read_dir` pass.
 ///
-/// Standalone `.gguf` dirs outside LM Studio (`lm-studio`, `lmstudio`, `.lmstudio`)
-/// are always downgraded to `ReviewFirst` so custom local weights can never be
-/// auto-selected or MCP-deleted.
+/// All downloaded GGUF weight directories (both LM Studio anchored and standalone Local GGUF)
+/// default to `ReviewFirst` so multi-GB model weights are never deleted without explicit review.
 #[allow(clippy::too_many_arguments)]
 pub fn build_gguf_candidate_from_names(
     dir: &Path,
@@ -346,6 +558,7 @@ pub fn build_gguf_candidate_from_names(
     now_secs: i64,
     proc_snapshot: &ActiveProcessSnapshot,
     pinned_keep_norm: &[String],
+    env_overrides: &CacheEnvOverrides,
     opts: &ScanOptions,
 ) -> Option<CandidateItem> {
     if !opts.include_ai_caches || gguf_files.is_empty() {
@@ -361,12 +574,13 @@ pub fn build_gguf_candidate_from_names(
     } else {
         dir_name.to_string()
     };
-    let anchored = is_lm_studio_anchored(dir);
-    let (ecosystem, proof, rebuild) = if anchored {
+    let anchored = is_lm_studio_anchored(dir, env_overrides);
+    let (ecosystem, proof, rebuild, review_reason) = if anchored {
         (
             "LM Studio",
             format!("LM Studio GGUF model ({})", first_name),
             "Re-download model in LM Studio".to_string(),
+            "Downloaded LM Studio GGUF model weights default to ReviewFirst; confirm before deleting",
         )
     } else {
         (
@@ -376,6 +590,7 @@ pub fn build_gguf_candidate_from_names(
                 first_name
             ),
             "Verify backup before deleting custom local GGUF weights".to_string(),
+            "Standalone .gguf directory outside LM Studio cache; review manually before deleting",
         )
     };
     let mut item = build_cache_item(
@@ -391,14 +606,8 @@ pub fn build_gguf_candidate_from_names(
         pinned_keep_norm,
         opts,
     );
-    if let Some(cand) = item
-        .as_mut()
-        .filter(|c| !anchored && c.safety == SafetyClass::SafeStale)
-    {
-        cand.safety = SafetyClass::ReviewFirst;
-        cand.safety_reason =
-            "Standalone .gguf directory outside LM Studio cache; review manually before deleting"
-                .to_string();
+    if let Some(ref mut cand) = item {
+        downgrade_downloaded_model_weights_to_review(cand, review_reason);
     }
     item
 }
@@ -720,23 +929,38 @@ pub fn has_gguf_ext(name: &str) -> bool {
         .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("gguf"))
 }
 
-fn is_lm_studio_anchored(dir: &Path) -> bool {
-    dir.ancestors().any(|anc| {
+/// Requires `~/.lmstudio`, `LMS_HOME`/`LM_STUDIO_MODELS`, OR `lm-studio`/`lmstudio`/`LM Studio`
+/// inside `.cache`, `AppData`, or `Library/Caches` (never an arbitrary folder named `lm-studio`).
+fn is_lm_studio_anchored(dir: &Path, env_overrides: &CacheEnvOverrides) -> bool {
+    if CacheEnvOverrides::is_ancestor_of(&env_overrides.lms_home, dir)
+        || CacheEnvOverrides::is_ancestor_of(&env_overrides.lm_studio_models, dir)
+    {
+        return true;
+    }
+    if dir.ancestors().any(|anc| {
+        anc.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|seg| seg.eq_ignore_ascii_case(".lmstudio"))
+    }) {
+        return true;
+    }
+    let has_lms_segment = dir.ancestors().any(|anc| {
         anc.file_name().and_then(|n| n.to_str()).is_some_and(|seg| {
             seg.eq_ignore_ascii_case("lm-studio")
                 || seg.eq_ignore_ascii_case("lmstudio")
-                || seg.eq_ignore_ascii_case(".lmstudio")
+                || seg.eq_ignore_ascii_case("lm studio")
         })
-    })
+    });
+    has_lms_segment && has_strict_cache_or_appdata_ancestry(dir, env_overrides)
 }
 
-fn build_ollama_store_item(
+fn build_ollama_store_items(
     models_dir: &Path,
     now_secs: i64,
     proc_snapshot: &ActiveProcessSnapshot,
     pinned_keep_norm: &[String],
     opts: &ScanOptions,
-) -> Option<CandidateItem> {
+) -> Vec<CandidateItem> {
     let manifests_dir = models_dir.join("manifests");
     let blobs_dir = models_dir.join("blobs");
 
@@ -754,7 +978,7 @@ fn build_ollama_store_item(
 
     // Detect orphaned unreferenced sha256-* blobs (never following symlinks/reparse points).
     let mut orphan_blobs: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&blobs_dir) {
+    if let Ok(entries) = std::fs::read_dir(win_fs_path(&blobs_dir)) {
         for entry in entries.flatten() {
             let Ok(meta) = entry.metadata() else {
                 continue;
@@ -770,59 +994,151 @@ fn build_ollama_store_item(
             }
         }
     }
+    orphan_blobs.sort();
 
-    let orphan_stats = if !orphan_blobs.is_empty() {
+    let orphan_aggregate = if !orphan_blobs.is_empty() {
         Some(measure_files(&orphan_blobs))
     } else {
         None
     };
 
-    let label = if model_names.is_empty() {
-        format!("Ollama Models ({} orphan blobs)", orphan_blobs.len())
-    } else if model_names.len() <= 3 {
-        format!("Ollama Models ({})", model_names.join(", "))
-    } else {
-        format!(
-            "Ollama Models ({}, +{} more)",
-            model_names[..2].join(", "),
-            model_names.len() - 2
-        )
-    };
+    let mut emitted = Vec::with_capacity(orphan_blobs.len() + 1);
 
-    let mut proof = format!(
-        "Ollama manifests/ + blobs/ ({} model(s), {} referenced blob(s)",
-        model_names.len(),
-        referenced_blobs.len()
-    );
-    if !orphan_blobs.is_empty() {
-        let orphan_bytes = orphan_stats.as_ref().map(|s| s.physical_bytes).unwrap_or(0);
-        proof.push_str(&format!(
-            ", {} orphaned blob(s) / {}",
-            orphan_blobs.len(),
-            crate::format_bytes(orphan_bytes)
-        ));
+    // 1. Emit each unreferenced `sha256-*` orphan blob separately so stale orphan layers can
+    //    be safely reclaimed without deleting `models/` or any active Ollama model!
+    for blob_path in &orphan_blobs {
+        let blob_usage = measure_files(std::slice::from_ref(blob_path));
+        let (last_active_epoch_secs, active_source) =
+            compute_last_active_epoch_secs(None, blob_path, blob_usage.newest_mtime_secs);
+        let age_secs = now_secs.saturating_sub(last_active_epoch_secs).max(0) as u64;
+        if let Some((safety, safety_reason, active_lock_detail)) = classify_candidate_with_norm_pins(
+            blob_path,
+            None,
+            ArtifactCategory::AiModelCache,
+            "Ollama",
+            blob_usage.is_reparse_root,
+            age_secs,
+            &active_source,
+            None,
+            proc_snapshot,
+            pinned_keep_norm,
+            opts,
+        ) {
+            let fname = blob_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("sha256-orphan");
+            let short: String = fname.chars().take(19).collect();
+            emitted.push(CandidateItem {
+                id: stable_item_id("ai-ollama-models", blob_path),
+                path: blob_path.clone(),
+                project_root: None,
+                anchor_proof: format!(
+                    "Unreferenced Ollama blob in blobs/{} (0 manifests reference digest)",
+                    fname
+                ),
+                rule_id: "ai-ollama-models".to_string(),
+                ecosystem: "Ollama".to_string(),
+                label: format!("Ollama Orphan Blob ({})", short),
+                category: ArtifactCategory::AiModelCache,
+                safety,
+                safety_reason,
+                rebuild_command:
+                    "Unreferenced orphan blob; safe to reclaim without affecting pulled models"
+                        .to_string(),
+                logical_bytes: blob_usage.logical_bytes,
+                physical_bytes: blob_usage.physical_bytes,
+                reclaimable_bytes: blob_usage.reclaimable_bytes,
+                shared_hardlink_bytes: blob_usage.shared_hardlink_bytes,
+                file_count: blob_usage.file_count,
+                hardlinked_files: blob_usage.hardlinked_files,
+                last_active_epoch_secs,
+                age_days: age_secs / 86_400,
+                active_lock_detail,
+                is_reparse_root: blob_usage.is_reparse_root,
+            });
+        }
     }
-    proof.push(')');
 
-    let rebuild = if let Some(first) = model_names.first() {
-        format!("ollama pull {}", first)
-    } else {
-        "ollama pull <model>".to_string()
-    };
+    // 2. Emit referenced Ollama models store strictly as ReviewFirst (never auto-SafeStale!),
+    //    subtracting separately-emitted orphan blob bytes so ScanReport totals never double-count.
+    if !model_names.is_empty() || orphan_blobs.is_empty() {
+        let label = if model_names.is_empty() {
+            "Ollama Models (empty store)".to_string()
+        } else if model_names.len() <= 3 {
+            format!("Ollama Models ({})", model_names.join(", "))
+        } else {
+            format!(
+                "Ollama Models ({}, +{} more)",
+                model_names[..2].join(", "),
+                model_names.len() - 2
+            )
+        };
 
-    build_cache_item(
-        models_dir,
-        "ai-ollama-models",
-        "Ollama",
-        label,
-        ArtifactCategory::AiModelCache,
-        proof,
-        rebuild,
-        now_secs,
-        proc_snapshot,
-        pinned_keep_norm,
-        opts,
-    )
+        let mut proof = format!(
+            "Ollama manifests/ + blobs/ ({} model(s), {} referenced blob(s)",
+            model_names.len(),
+            referenced_blobs.len()
+        );
+        if !orphan_blobs.is_empty() {
+            let orphan_bytes = orphan_aggregate
+                .as_ref()
+                .map(|s| s.physical_bytes)
+                .unwrap_or(0);
+            proof.push_str(&format!(
+                "; {} orphaned blob(s) / {} emitted separately",
+                orphan_blobs.len(),
+                crate::format_bytes(orphan_bytes)
+            ));
+        }
+        proof.push(')');
+
+        let rebuild = if let Some(first) = model_names.first() {
+            format!("ollama pull {}", first)
+        } else {
+            "ollama pull <model>".to_string()
+        };
+
+        if let Some(mut store_item) = build_cache_item(
+            models_dir,
+            "ai-ollama-models",
+            "Ollama",
+            label,
+            ArtifactCategory::AiModelCache,
+            proof,
+            rebuild,
+            now_secs,
+            proc_snapshot,
+            pinned_keep_norm,
+            opts,
+        ) {
+            if let Some(ref o_stats) = orphan_aggregate {
+                store_item.logical_bytes = store_item
+                    .logical_bytes
+                    .saturating_sub(o_stats.logical_bytes);
+                store_item.physical_bytes = store_item
+                    .physical_bytes
+                    .saturating_sub(o_stats.physical_bytes);
+                store_item.reclaimable_bytes = store_item
+                    .reclaimable_bytes
+                    .saturating_sub(o_stats.reclaimable_bytes);
+                store_item.shared_hardlink_bytes = store_item
+                    .shared_hardlink_bytes
+                    .saturating_sub(o_stats.shared_hardlink_bytes);
+                store_item.file_count = store_item.file_count.saturating_sub(o_stats.file_count);
+                store_item.hardlinked_files = store_item
+                    .hardlinked_files
+                    .saturating_sub(o_stats.hardlinked_files);
+            }
+            downgrade_downloaded_model_weights_to_review(
+                &mut store_item,
+                "Downloaded Ollama model store defaults to ReviewFirst; only unreferenced orphan blobs are eligible for SafeStale",
+            );
+            emitted.push(store_item);
+        }
+    }
+
+    emitted
 }
 
 const MAX_OLLAMA_MANIFEST_DEPTH: usize = 16;
@@ -837,7 +1153,7 @@ fn collect_ollama_manifests(
     if depth > MAX_OLLAMA_MANIFEST_DEPTH {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(cur) else {
+    let Ok(entries) = std::fs::read_dir(win_fs_path(cur)) else {
         return;
     };
     for entry in entries.flatten() {
@@ -862,7 +1178,7 @@ fn collect_ollama_manifests(
                     model_names.push(format!("{}:{}", model, tag));
                 }
             }
-            if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Ok(content) = std::fs::read_to_string(win_fs_path(&path)) {
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
                     if let Some(d) = json.pointer("/config/digest").and_then(|v| v.as_str()) {
                         referenced_blobs.insert(digest_to_blob_name(d));
@@ -882,6 +1198,199 @@ fn collect_ollama_manifests(
 
 fn digest_to_blob_name(digest: &str) -> String {
     digest.replace(':', "-").to_ascii_lowercase()
+}
+
+/// Live execution-time re-verification for plan entries whose `project_root` is `None`.
+/// Rejects unknown rules, `ProjectArtifact` rules missing a `project_root`, and any directory
+/// or file that does not currently satisfy the strict ancestry + internal marker invariants of
+/// `rule_id` on disk.
+pub fn verify_non_project_rule_target(path: &Path, rule_id: &str) -> Result<(), String> {
+    let Some(rule) = builtin_rules().iter().find(|r| r.id == rule_id) else {
+        return Err(format!("unknown rule_id '{}'", rule_id));
+    };
+    if rule.category == ArtifactCategory::ProjectArtifact {
+        return Err(format!(
+            "ProjectArtifact rule '{}' requires a verified project_root (got None)",
+            rule_id
+        ));
+    }
+
+    let meta = std::fs::symlink_metadata(win_fs_path(path))
+        .map_err(|e| format!("target '{}' inaccessible: {}", path.display(), e))?;
+    if meta_is_reparse(&meta) {
+        return Err(format!(
+            "target '{}' is a symlink/reparse point",
+            path.display()
+        ));
+    }
+
+    let env_overrides = CacheEnvOverrides::capture();
+
+    // Case 1: Individual unreferenced Ollama orphan blob file (`models/blobs/sha256-<digest>`).
+    if meta.is_file() {
+        if rule_id != "ai-ollama-models" {
+            return Err(format!(
+                "file target '{}' is invalid for directory cache rule '{}'",
+                path.display(),
+                rule_id
+            ));
+        }
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("non-UTF-8 blob filename '{}'", path.display()))?;
+        if !fname.starts_with("sha256-") || fname.len() <= 7 {
+            return Err(format!(
+                "file '{}' is not an Ollama sha256-* blob",
+                path.display()
+            ));
+        }
+        let blobs_dir = path
+            .parent()
+            .ok_or_else(|| "missing blobs parent".to_string())?;
+        let blobs_name = blobs_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !blobs_name.eq_ignore_ascii_case("blobs") || !is_dir_non_reparse(blobs_dir) {
+            return Err(format!(
+                "blob '{}' does not reside inside a regular 'blobs' directory",
+                path.display()
+            ));
+        }
+        let models_dir = blobs_dir
+            .parent()
+            .ok_or_else(|| "missing models parent".to_string())?;
+        let manifests_dir = models_dir.join("manifests");
+        if !is_dir_non_reparse(models_dir) || !is_dir_non_reparse(&manifests_dir) {
+            return Err(format!(
+                "Ollama store '{}' is missing manifests/ directory",
+                models_dir.display()
+            ));
+        }
+        let models_name = models_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let store_parent = models_dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let valid_store = (models_name == "models"
+            && matches!(store_parent.as_str(), "ollama" | ".ollama"))
+            || is_dir_non_reparse(&manifests_dir.join("registry.ollama.ai"))
+            || CacheEnvOverrides::matches(&env_overrides.ollama_models, models_dir);
+        if !valid_store {
+            return Err(format!(
+                "'{}' is not an anchored Ollama models store",
+                models_dir.display()
+            ));
+        }
+        let mut names = Vec::new();
+        let mut referenced = HashSet::new();
+        collect_ollama_manifests(
+            &manifests_dir,
+            &manifests_dir,
+            0,
+            &mut names,
+            &mut referenced,
+        );
+        if referenced.contains(&fname.to_ascii_lowercase()) {
+            return Err(format!(
+                "Ollama blob '{}' is now referenced by an installed model manifest",
+                fname
+            ));
+        }
+        return Ok(());
+    }
+
+    if !meta.is_dir() {
+        return Err(format!(
+            "target '{}' is neither a directory nor a verified blob file",
+            path.display()
+        ));
+    }
+
+    let dir_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("target '{}' has no valid directory name", path.display()))?;
+
+    // Case 2: LM Studio / Local GGUF model directory (`ai-lm-studio-gguf`).
+    if rule_id == "ai-lm-studio-gguf" {
+        let entries = std::fs::read_dir(win_fs_path(path))
+            .map_err(|e| format!("cannot read '{}': {}", path.display(), e))?;
+        let mut has_gguf = false;
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let name_str = fname.to_string_lossy();
+            if name_str.eq_ignore_ascii_case(".git") {
+                return Err(format!(
+                    "target '{}' is a Git repository root",
+                    path.display()
+                ));
+            }
+            let Ok(emeta) = entry.metadata() else {
+                continue;
+            };
+            if meta_is_reparse(&emeta) || !emeta.is_file() {
+                continue;
+            }
+            if crate::scanner::is_project_root_manifest_file(&name_str) {
+                return Err(format!(
+                    "target '{}' contains developer project manifest '{}'",
+                    path.display(),
+                    name_str
+                ));
+            }
+            if has_gguf_ext(&name_str) {
+                has_gguf = true;
+            }
+        }
+        if !has_gguf {
+            return Err(format!(
+                "target '{}' contains no direct .gguf files for rule 'ai-lm-studio-gguf'",
+                path.display()
+            ));
+        }
+        return Ok(());
+    }
+
+    // Case 3: All other GlobalPackageCache and AiModelCache directory rules.
+    let probe_opts = ScanOptions {
+        roots: Vec::new(),
+        min_age_secs: 0,
+        include_ai_caches: true,
+        include_global_caches: true,
+        include_recent_as_review: true,
+        pinned_keep_paths: Vec::new(),
+        max_depth: Some(1),
+    };
+    let dummy_proc: OnceLock<ActiveProcessSnapshot> = OnceLock::new();
+    let _ = dummy_proc.set(ActiveProcessSnapshot::default());
+    let target_norm = normalize_path_for_match(path);
+    if let Some(items) = try_match_ai_or_global_cache_inner(
+        path,
+        dir_name,
+        0,
+        &dummy_proc,
+        &[],
+        &env_overrides,
+        &probe_opts,
+        Some(rule_id),
+    ) {
+        if items.iter().any(|item| {
+            item.rule_id == rule_id && normalize_path_for_match(&item.path) == target_norm
+        }) {
+            return Ok(());
+        }
+    }
+
+    Err(format!(
+        "target '{}' does not match rule '{}' markers or required cache ancestry",
+        path.display(),
+        rule_id
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -911,6 +1420,7 @@ fn build_cache_item(
         usage.is_reparse_root,
         age_secs,
         &active_source,
+        None,
         proc_snapshot,
         pinned_keep_norm,
         opts,

@@ -3,14 +3,17 @@ use buildreap_core::{
     parse_age_duration, scan, CandidateItem, SafetyClass, ScanOptions,
 };
 use buildreap_engine::{
-    build_dry_run_plan, compute_plan_sha256_for_mode, execute_cleanup_plan, is_path_pinned,
+    build_dry_run_plan, compute_plan_sha256_for_plan, execute_cleanup_plan, is_path_pinned,
     load_and_verify_plan_file, load_keep_list, validate_path_not_blocked, verify_plan_integrity,
     CleanupMode, CleanupPlan,
 };
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
@@ -21,6 +24,103 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB hard cap
 const MAX_MCP_HEADER_LINE_BYTES: usize = 16 * 1024; // 16 KiB per header line
 const MAX_MCP_HEADERS: usize = 64;
+
+/// Minimum allowed `older_than` age floor (24 hours) for MCP cleanup planning (`BR-C1`).
+const MIN_MCP_CLEANUP_AGE_SECS: u64 = 86_400;
+/// Maximum lifetime of a server-issued MCP plan in the in-memory session registry.
+const MCP_SESSION_PLAN_TTL: Duration = Duration::from_secs(15 * 60);
+/// Hard cap on simultaneously cached plans in the MCP session registry.
+const MAX_MCP_SESSION_PLANS: usize = 64;
+
+struct IssuedPlanEntry {
+    plan_json: String,
+    issued_at: Instant,
+    saved_path_canon: Option<PathBuf>,
+}
+
+fn issued_plan_registry() -> &'static Mutex<HashMap<String, IssuedPlanEntry>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, IssuedPlanEntry>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prune_expired_session_plans(map: &mut HashMap<String, IssuedPlanEntry>, now: Instant) {
+    map.retain(|_, entry| now.duration_since(entry.issued_at) <= MCP_SESSION_PLAN_TTL);
+}
+
+fn record_issued_plan(plan: &CleanupPlan, saved_path: Option<&Path>) {
+    let Ok(plan_json) = serde_json::to_string(plan) else {
+        return;
+    };
+    let saved_path_canon = saved_path.and_then(|p| fs::canonicalize(p).ok());
+    let now = Instant::now();
+    let mut map = issued_plan_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    prune_expired_session_plans(&mut map, now);
+    if map.len() >= MAX_MCP_SESSION_PLANS {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, e)| e.issued_at)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+    map.insert(
+        plan.plan_sha256.to_ascii_lowercase(),
+        IssuedPlanEntry {
+            plan_json,
+            issued_at: now,
+            saved_path_canon,
+        },
+    );
+}
+
+fn verify_plan_was_issued_by_session(
+    plan: &CleanupPlan,
+    source_file: Option<&Path>,
+) -> Result<(), String> {
+    let key = plan.plan_sha256.trim().to_ascii_lowercase();
+    let submitted_json =
+        serde_json::to_string(plan).map_err(|e| format!("failed to serialize plan: {}", e))?;
+    let now = Instant::now();
+    let mut map = issued_plan_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    prune_expired_session_plans(&mut map, now);
+    let Some(entry) = map.get(&key) else {
+        return Err(
+            "MCP safety rejection: plan was not issued by preview_cleanup_plan in this server session (or its 15-minute session TTL expired)"
+                .to_string(),
+        );
+    };
+    if entry.plan_json != submitted_json {
+        return Err(
+            "MCP safety rejection: submitted plan does not exactly match the server-issued plan manifest"
+                .to_string(),
+        );
+    }
+    if let Some(path) = source_file {
+        let canon = fs::canonicalize(path)
+            .map_err(|e| format!("MCP safety rejection: cannot canonicalize plan_file: {}", e))?;
+        if let Some(ref recorded_path) = entry.saved_path_canon {
+            if &canon != recorded_path {
+                return Err(
+                    "MCP safety rejection: plan_file does not match the path saved by preview_cleanup_plan"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn consume_issued_plan(plan_sha256: &str) {
+    let mut map = issued_plan_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(&plan_sha256.trim().to_ascii_lowercase());
+}
 
 const RESERVED_CONFIG_FILENAMES: &[&str] = &[
     "keep_list.json",
@@ -409,7 +509,7 @@ fn tools_list_payload() -> Value {
                         "older_than": {
                             "type": "string",
                             "default": "14d",
-                            "description": "Minimum age threshold for SafeStale classification."
+                            "description": "Minimum age threshold for SafeStale classification (minimum '1d' / 24h over MCP)."
                         },
                         "include_ai_caches": {
                             "type": "boolean",
@@ -423,13 +523,13 @@ fn tools_list_payload() -> Value {
                         },
                         "mode": {
                             "type": "string",
-                            "enum": ["recycle_bin", "fast_purge"],
+                            "enum": ["recycle_bin"],
                             "default": "recycle_bin",
-                            "description": "Hinted execution mode recorded in the plan manifest."
+                            "description": "Execution mode (MCP is strictly restricted to recoverable 'recycle_bin'; use CLI/GUI for explicit opt-in fast_purge)."
                         },
                         "save_plan_path": {
                             "type": "string",
-                            "description": "Optional file path where the generated SHA-256 plan manifest JSON will be saved."
+                            "description": "Optional .json file path strictly inside <data_dir>/plans/ where the generated SHA-256 plan manifest will be saved."
                         },
                         "selected_paths": {
                             "type": "array",
@@ -442,26 +542,21 @@ fn tools_list_payload() -> Value {
             },
             {
                 "name": "reclaim_approved_plan",
-                "description": "Execute a previously previewed cleanup plan ONLY after verifying its exact SHA-256 hash and enforcing SafeStale-only, keep-list, reparse-point, and immutable blocklist invariants.",
+                "description": "Execute a RecycleBin cleanup plan previously issued by preview_cleanup_plan in this server session ONLY after verifying its exact SHA-256 hash and enforcing SafeStale-only, keep-list, reparse-point, and immutable blocklist invariants.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "plan": {
                             "type": "object",
-                            "description": "Full CleanupPlan JSON object returned by preview_cleanup_plan."
+                            "description": "Exact CleanupPlan JSON object issued by preview_cleanup_plan in this server session."
                         },
                         "plan_file": {
                             "type": "string",
-                            "description": "Path to a saved CleanupPlan JSON file created by preview_cleanup_plan or the CLI."
+                            "description": "Path inside <data_dir>/plans/ to a saved CleanupPlan JSON file created by preview_cleanup_plan in this server session."
                         },
                         "plan_sha256": {
                             "type": "string",
                             "description": "Exact 64-character lowercase hex SHA-256 hash approving the cleanup plan."
-                        },
-                        "mode": {
-                            "type": "string",
-                            "enum": ["recycle_bin", "fast_purge"],
-                            "description": "Optional override execution mode (defaults to the plan's mode_hint or recycle_bin)."
                         }
                     },
                     "required": ["plan_sha256"],
@@ -527,6 +622,7 @@ fn handle_tools_call(req_id: Value, params: Option<&Value>, data_dir: Option<&Pa
 fn build_scan_options(
     args: &Map<String, Value>,
     data_dir: Option<&Path>,
+    enforce_min_age_floor: bool,
 ) -> Result<ScanOptions, String> {
     let older_than_spec = match args.get("older_than") {
         None | Some(Value::Null) => "14d",
@@ -534,6 +630,12 @@ fn build_scan_options(
         Some(_) => return Err("parameter 'older_than' must be a string (e.g. '14d')".to_string()),
     };
     let min_age_secs = parse_age_duration(older_than_spec)?;
+    if enforce_min_age_floor && min_age_secs < MIN_MCP_CLEANUP_AGE_SECS {
+        return Err(format!(
+            "MCP safety rejection: parameter 'older_than' ('{}') must be at least 24h ({}s) for cleanup plans",
+            older_than_spec, MIN_MCP_CLEANUP_AGE_SECS
+        ));
+    }
 
     let include_ai_caches = parse_optional_bool(args, "include_ai_caches", true)?;
     let include_global_caches = parse_optional_bool(args, "include_global_caches", true)?;
@@ -626,16 +728,24 @@ fn normalize_path_key(path: &Path) -> String {
         .map(|s| format!(r"\\{}", s))
         .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
         .unwrap_or(raw);
-    let trimmed = stripped.trim_end_matches('\\');
-    if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
+    let looks_win = cfg!(windows)
+        || stripped.starts_with(r"\\")
+        || (stripped.len() >= 2
+            && stripped.as_bytes()[0].is_ascii_alphabetic()
+            && stripped.as_bytes()[1] == b':');
+    if looks_win {
+        stripped.trim_end_matches('\\').to_ascii_lowercase()
     } else {
-        trimmed.to_string()
+        let mut s = stripped.replace('\\', "/");
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        s
     }
 }
 
 fn tool_scan_developer_bloat(args: &Map<String, Value>, data_dir: Option<&Path>) -> Value {
-    let opts = match build_scan_options(args, data_dir) {
+    let opts = match build_scan_options(args, data_dir, false) {
         Ok(o) => o,
         Err(e) => return tool_text_result(e, true),
     };
@@ -661,18 +771,17 @@ fn tool_scan_developer_bloat(args: &Map<String, Value>, data_dir: Option<&Path>)
 }
 
 fn metadata_is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn is_windows_reserved_device_segment(seg: &str) -> bool {
@@ -705,7 +814,124 @@ fn is_windows_reserved_device_segment(seg: &str) -> bool {
     )
 }
 
-fn validate_save_plan_path(raw: &str, data_dir: Option<&Path>) -> Result<PathBuf, String> {
+fn norm_path_is_strict_child_or_eq(base_key: &str, candidate_key: &str) -> bool {
+    if candidate_key == base_key {
+        return true;
+    }
+    let sep = if base_key.contains('\\') { '\\' } else { '/' };
+    let prefix = if base_key.ends_with(sep) {
+        base_key.to_string()
+    } else {
+        format!("{}{}", base_key, sep)
+    };
+    candidate_key.starts_with(&prefix)
+}
+
+fn strip_prefix_normalized_components(root_dir: &Path, target: &Path) -> Option<Vec<String>> {
+    let root_key = normalize_path_key(root_dir);
+    let target_key = normalize_path_key(target);
+    if target_key == root_key {
+        return Some(Vec::new());
+    }
+    let sep = if root_key.contains('\\') { '\\' } else { '/' };
+    let prefix = if root_key.ends_with(sep) {
+        root_key.clone()
+    } else {
+        format!("{}{}", root_key, sep)
+    };
+    if !target_key.starts_with(&prefix) {
+        return None;
+    }
+
+    // Preserve target's original segment casing (for Unix/display) by splitting the normalized
+    // un-prefixed raw string starting at the matching component count.
+    let target_raw = {
+        let s = target.to_string_lossy();
+        let looks_win = cfg!(windows)
+            || s.starts_with(r"\\")
+            || (s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':');
+        if looks_win {
+            let unified = s.replace('/', "\\");
+            strip_ascii_prefix_ignore_case(&unified, r"\\?\unc\")
+                .map(|r| format!(r"\\{}", r))
+                .or_else(|| unified.strip_prefix(r"\\?\").map(str::to_string))
+                .unwrap_or(unified)
+        } else {
+            s.into_owned()
+        }
+    };
+    let root_raw = {
+        let s = root_dir.to_string_lossy();
+        let looks_win = cfg!(windows)
+            || s.starts_with(r"\\")
+            || (s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':');
+        if looks_win {
+            let unified = s.replace('/', "\\");
+            strip_ascii_prefix_ignore_case(&unified, r"\\?\unc\")
+                .map(|r| format!(r"\\{}", r))
+                .or_else(|| unified.strip_prefix(r"\\?\").map(str::to_string))
+                .unwrap_or(unified)
+        } else {
+            s.into_owned()
+        }
+    };
+    let root_parts_len = root_raw
+        .split(['\\', '/'])
+        .filter(|p| !p.is_empty())
+        .count();
+    let target_parts: Vec<&str> = target_raw
+        .split(['\\', '/'])
+        .filter(|p| !p.is_empty())
+        .collect();
+    if target_parts.len() < root_parts_len {
+        return None;
+    }
+    Some(
+        target_parts[root_parts_len..]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    )
+}
+
+/// Checks that no path component strictly inside `root_dir` down to `target` (inclusive) is a
+/// symlink or NTFS junction. Junctions *above* `root_dir` (such as Scoop's `current\` and
+/// `"persist": "data"` directory junctions) are intentionally permitted.
+/// Handles Windows `\\?\` canonical prefixes and differing casing cleanly.
+fn ensure_no_reparse_inside_dir(root_dir: &Path, target: &Path) -> Result<(), String> {
+    let rel_segs = strip_prefix_normalized_components(root_dir, target).ok_or_else(|| {
+        format!(
+            "rejected plan path: '{}' is not inside '{}'",
+            target.display(),
+            root_dir.display()
+        )
+    })?;
+    let mut cur = root_dir.to_path_buf();
+    for seg in rel_segs {
+        cur.push(&seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if metadata_is_reparse_or_symlink(&meta) {
+                    return Err(format!(
+                        "rejected plan path: '{}' inside data/plans/ is a symlink/reparse point",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "rejected plan path: cannot inspect '{}': {}",
+                    cur.display(),
+                    e
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_plan_lexical_safety(raw: &str) -> Result<PathBuf, String> {
     if raw.trim().is_empty() {
         return Err("parameter 'save_plan_path' must be a non-empty path".to_string());
     }
@@ -713,42 +939,51 @@ fn validate_save_plan_path(raw: &str, data_dir: Option<&Path>) -> Result<PathBuf
         return Err("rejected 'save_plan_path': path contains NUL byte".to_string());
     }
 
-    let unified = raw.replace('/', "\\");
-    if unified.starts_with(r"\\.\") || unified.starts_with(r"\\??\") {
-        return Err(
-            "rejected 'save_plan_path': Win32 device/NT namespace paths are forbidden".to_string(),
-        );
-    }
-    let stripped = if let Some(unc_rest) = strip_ascii_prefix_ignore_case(&unified, r"\\?\unc\") {
-        if unc_rest.is_empty()
-            || unc_rest.starts_with('\\')
-            || unc_rest.starts_with(r".\")
-            || unc_rest == "."
-            || unc_rest.starts_with(r"?\")
-            || unc_rest == "?"
-        {
+    let looks_windows_raw = cfg!(windows)
+        || raw.starts_with(r"\\")
+        || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':');
+
+    let stripped = if looks_windows_raw {
+        let unified = raw.replace('/', "\\");
+        if unified.starts_with(r"\\.\") || unified.starts_with(r"\\??\") {
             return Err(
-                "rejected 'save_plan_path': Win32 device/malformed UNC extended path is forbidden"
+                "rejected 'save_plan_path': Win32 device/NT namespace paths are forbidden"
                     .to_string(),
             );
         }
-        format!(r"\\{}", unc_rest)
-    } else if let Some(rest) = unified.strip_prefix(r"\\?\") {
-        if rest.is_empty()
-            || rest.starts_with('\\')
-            || rest.starts_with(r".\")
-            || rest.starts_with(r"?\")
-            || strip_ascii_prefix_ignore_case(rest, "globalroot").is_some()
-            || strip_ascii_prefix_ignore_case(rest, "volume{").is_some()
-        {
-            return Err(
-                "rejected 'save_plan_path': Win32 device/GLOBALROOT/Volume path is forbidden"
-                    .to_string(),
-            );
+        if let Some(unc_rest) = strip_ascii_prefix_ignore_case(&unified, r"\\?\unc\") {
+            if unc_rest.is_empty()
+                || unc_rest.starts_with('\\')
+                || unc_rest.starts_with(r".\")
+                || unc_rest == "."
+                || unc_rest.starts_with(r"?\")
+                || unc_rest == "?"
+            {
+                return Err(
+                    "rejected 'save_plan_path': Win32 device/malformed UNC extended path is forbidden"
+                        .to_string(),
+                );
+            }
+            format!(r"\\{}", unc_rest)
+        } else if let Some(rest) = unified.strip_prefix(r"\\?\") {
+            if rest.is_empty()
+                || rest.starts_with('\\')
+                || rest.starts_with(r".\")
+                || rest.starts_with(r"?\")
+                || strip_ascii_prefix_ignore_case(rest, "globalroot").is_some()
+                || strip_ascii_prefix_ignore_case(rest, "volume{").is_some()
+            {
+                return Err(
+                    "rejected 'save_plan_path': Win32 device/GLOBALROOT/Volume path is forbidden"
+                        .to_string(),
+                );
+            }
+            rest.to_string()
+        } else {
+            unified
         }
-        rest.to_string()
     } else {
-        unified
+        raw.to_string()
     };
 
     if let Some(unc_rest) = stripped.strip_prefix(r"\\") {
@@ -878,114 +1113,149 @@ fn validate_save_plan_path(raw: &str, data_dir: Option<&Path>) -> Result<PathBuf
         ));
     }
 
+    Ok(path)
+}
+
+/// Resolve and confine `candidate` strictly inside `<data_dir>/plans/`, supporting Scoop
+/// `current\` and `"persist": "data"` junctions *above* `<data_dir>` while strictly rejecting
+/// any symlink or NTFS junction *inside* `<data_dir>/plans/`.
+fn resolve_confined_plans_path(
+    candidate: &Path,
+    data_dir: Option<&Path>,
+    allow_create_dirs: bool,
+) -> Result<PathBuf, String> {
+    let base_data_dir = data_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(buildreap_engine::portable_data_dir);
+    let logical_plans_dir = base_data_dir.join("plans");
+
+    // Create base_data_dir (if missing and allowed) before canonicalizing so Scoop junctions
+    // above data_dir resolve cleanly.
+    if allow_create_dirs && !base_data_dir.exists() {
+        fs::create_dir_all(&base_data_dir).map_err(|e| {
+            format!(
+                "failed to create data directory '{}': {}",
+                base_data_dir.display(),
+                e
+            )
+        })?;
+    }
+
+    // Refuse if `<data_dir>/plans` itself already exists as a symlink/junction.
+    match fs::symlink_metadata(&logical_plans_dir) {
+        Ok(meta) => {
+            if metadata_is_reparse_or_symlink(&meta) {
+                return Err(format!(
+                    "rejected 'save_plan_path': '{}' is a symlink/reparse point",
+                    logical_plans_dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "rejected 'save_plan_path': '{}' is not a directory",
+                    logical_plans_dir.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "rejected 'save_plan_path': cannot inspect '{}': {}",
+                logical_plans_dir.display(),
+                e
+            ));
+        }
+    }
+
+    let canon_data_dir = fs::canonicalize(&base_data_dir).ok();
+    let logical_plans_key = normalize_path_key(&logical_plans_dir);
+    let canon_plans_dir = canon_data_dir.as_ref().map(|d| d.join("plans"));
+    let canon_plans_key = canon_plans_dir.as_deref().map(normalize_path_key);
+
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| "rejected 'save_plan_path': missing parent directory".to_string())?;
+    let parent_key = normalize_path_key(parent);
+
+    let matched_root = if norm_path_is_strict_child_or_eq(&logical_plans_key, &parent_key) {
+        Some(base_data_dir.clone())
+    } else if canon_plans_key
+        .as_deref()
+        .is_some_and(|ck| norm_path_is_strict_child_or_eq(ck, &parent_key))
+    {
+        canon_data_dir.clone()
+    } else {
+        None
+    };
+
+    let Some(root_for_check) = matched_root else {
+        return Err(format!(
+            "rejected 'save_plan_path': MCP plan files are strictly confined to '{}'",
+            logical_plans_dir.display()
+        ));
+    };
+
+    // Ensure zero symlinks or NTFS junctions exist anywhere INSIDE `<data_dir>` down to candidate!
+    ensure_no_reparse_inside_dir(&root_for_check, candidate)?;
+
+    if allow_create_dirs && !parent.exists() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create plan directory '{}': {}",
+                parent.display(),
+                e
+            )
+        })?;
+        ensure_no_reparse_inside_dir(&root_for_check, candidate)?;
+    }
+
+    if let (Some(canon_base), Ok(canon_parent)) =
+        (canon_data_dir.as_ref(), fs::canonicalize(parent))
+    {
+        let expected_canon_plans = canon_base.join("plans");
+        let exp_key = normalize_path_key(&expected_canon_plans);
+        let par_key = normalize_path_key(&canon_parent);
+        if !norm_path_is_strict_child_or_eq(&exp_key, &par_key) {
+            return Err(format!(
+                "rejected 'save_plan_path': resolved parent '{}' escapes '{}'",
+                canon_parent.display(),
+                expected_canon_plans.display()
+            ));
+        }
+    }
+
+    Ok(candidate.to_path_buf())
+}
+
+fn validate_save_plan_path(raw: &str, data_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let path = validate_plan_lexical_safety(raw)?;
+    let confined = resolve_confined_plans_path(&path, data_dir, true)?;
+
     // Refuse overwriting any existing file, directory, or symlink/reparse point.
-    match fs::symlink_metadata(&path) {
+    match fs::symlink_metadata(&confined) {
         Ok(meta) => {
             if metadata_is_reparse_or_symlink(&meta) {
                 return Err(format!(
                     "rejected 'save_plan_path': target '{}' is a symlink/reparse point",
-                    path.display()
+                    confined.display()
                 ));
             }
             return Err(format!(
                 "rejected 'save_plan_path': refusing to overwrite existing path '{}'",
-                path.display()
+                confined.display()
             ));
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => {
             return Err(format!(
                 "rejected 'save_plan_path': cannot inspect '{}': {}",
-                path.display(),
+                confined.display(),
                 e
             ));
         }
     }
 
-    let parent = path
-        .parent()
-        .ok_or_else(|| "rejected 'save_plan_path': missing parent directory".to_string())?;
-
-    // Check every existing ancestor up to root for symlinks/reparse points.
-    let mut ancestor = Some(parent);
-    while let Some(dir) = ancestor {
-        match fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if metadata_is_reparse_or_symlink(&meta) {
-                    return Err(format!(
-                        "rejected 'save_plan_path': ancestor '{}' is a symlink/reparse point",
-                        dir.display()
-                    ));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "rejected 'save_plan_path': cannot inspect ancestor '{}': {}",
-                    dir.display(),
-                    e
-                ));
-            }
-        }
-        ancestor = dir.parent();
-    }
-
-    // Allow creating subdirectories only inside <data_dir>; otherwise parent must already exist.
-    let inside_data_dir = data_dir
-        .map(|d| {
-            let base = normalize_path_key(d);
-            let candidate = normalize_path_key(parent);
-            candidate == base || candidate.starts_with(&format!("{}\\", base))
-        })
-        .unwrap_or(false);
-
-    if !parent.exists() {
-        if inside_data_dir {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create plan directory '{}': {}",
-                    parent.display(),
-                    e
-                )
-            })?;
-        } else {
-            return Err(format!(
-                "rejected 'save_plan_path': parent directory '{}' does not exist",
-                parent.display()
-            ));
-        }
-    }
-
-    // Verify canonicalized parent path does not resolve into a blocked OS or sensitive dir
-    // (defeats 8.3 short-name aliases on existing directories).
-    if let Ok(canon_parent) = fs::canonicalize(parent) {
-        let mut canon_segs: Vec<String> = Vec::new();
-        for comp in canon_parent.components() {
-            if let Component::Normal(seg) = comp {
-                let lower = seg.to_string_lossy().to_ascii_lowercase();
-                if BLOCKED_PLAN_SEGMENTS.contains(&lower.as_str()) {
-                    return Err(format!(
-                        "rejected 'save_plan_path': resolved parent '{}' enters sensitive directory '{}'",
-                        canon_parent.display(),
-                        lower
-                    ));
-                }
-                canon_segs.push(lower);
-            }
-        }
-        if let Some(first) = canon_segs
-            .first()
-            .filter(|first| BLOCKED_PLAN_ROOT_DIRS.contains(&first.as_str()))
-        {
-            return Err(format!(
-                "rejected 'save_plan_path': resolved parent '{}' enters system directory '{}'",
-                canon_parent.display(),
-                first
-            ));
-        }
-    }
-
-    Ok(path)
+    Ok(confined)
 }
 
 fn write_plan_exclusively(plan: &CleanupPlan, out_path: &Path) -> Result<(), String> {
@@ -1023,13 +1293,20 @@ fn tool_preview_cleanup_plan(args: &Map<String, Value>, data_dir: Option<&Path>)
         );
     }
 
-    let opts = match build_scan_options(args, data_dir) {
+    let opts = match build_scan_options(args, data_dir, true) {
         Ok(o) => o,
         Err(e) => return tool_text_result(e, true),
     };
 
     let mode = match parse_cleanup_mode(args, CleanupMode::RecycleBin) {
-        Ok(m) => m,
+        Ok(CleanupMode::RecycleBin) => CleanupMode::RecycleBin,
+        Ok(CleanupMode::FastPurge) => {
+            return tool_text_result(
+                "MCP safety rejection: fast_purge is disabled over MCP; only recoverable 'recycle_bin' plans may be previewed or executed via MCP (use the CLI or GUI for explicit opt-in fast_purge)"
+                    .to_string(),
+                true,
+            );
+        }
         Err(e) => return tool_text_result(e, true),
     };
 
@@ -1087,6 +1364,8 @@ fn tool_preview_cleanup_plan(args: &Map<String, Value>, data_dir: Option<&Path>)
         saved_plan_path = Some(out_path.to_string_lossy().to_string());
     }
 
+    record_issued_plan(&plan, save_path.as_deref());
+
     let payload = json!({
         "dry_run": true,
         "safe_stale_only": true,
@@ -1102,6 +1381,14 @@ fn tool_preview_cleanup_plan(args: &Map<String, Value>, data_dir: Option<&Path>)
 }
 
 fn tool_reclaim_approved_plan(args: &Map<String, Value>, data_dir: Option<&Path>) -> Value {
+    if args.contains_key("mode") {
+        return tool_text_result(
+            "MCP safety rejection: parameter 'mode' override is forbidden on reclaim_approved_plan; plans always execute in their signed RecycleBin mode"
+                .to_string(),
+            true,
+        );
+    }
+
     let caller_sha = match args.get("plan_sha256").and_then(Value::as_str) {
         Some(s) => s.trim().to_ascii_lowercase(),
         None => {
@@ -1122,16 +1409,24 @@ fn tool_reclaim_approved_plan(args: &Map<String, Value>, data_dir: Option<&Path>
     let plan_obj = args.get("plan").filter(|v| !v.is_null());
     let plan_file = args.get("plan_file").filter(|v| !v.is_null());
 
-    let plan: CleanupPlan = match (plan_obj, plan_file) {
+    let (plan, source_file): (CleanupPlan, Option<PathBuf>) = match (plan_obj, plan_file) {
         (Some(val), None) => match serde_json::from_value(val.clone()) {
-            Ok(p) => p,
+            Ok(p) => (p, None),
             Err(e) => {
                 return tool_text_result(format!("Invalid 'plan' object: {}", e), true);
             }
         },
         (None, Some(Value::String(path_str))) if !path_str.trim().is_empty() => {
-            match load_and_verify_plan_file(Path::new(path_str)) {
+            let safe_lex = match validate_plan_lexical_safety(path_str) {
                 Ok(p) => p,
+                Err(e) => return tool_text_result(e, true),
+            };
+            let confined_path = match resolve_confined_plans_path(&safe_lex, data_dir, false) {
+                Ok(p) => p,
+                Err(e) => return tool_text_result(e, true),
+            };
+            match load_and_verify_plan_file(&confined_path) {
+                Ok(p) => (p, Some(confined_path)),
                 Err(e) => {
                     return tool_text_result(
                         format!("Rejected plan file '{}': {}", path_str, e),
@@ -1160,11 +1455,25 @@ fn tool_reclaim_approved_plan(args: &Map<String, Value>, data_dir: Option<&Path>
         }
     };
 
+    if plan.mode_hint != CleanupMode::RecycleBin {
+        return tool_text_result(
+            format!(
+                "MCP safety rejection: plan mode_hint is {:?}; MCP only permits recoverable RecycleBin plans (use the CLI or GUI for explicit opt-in FastPurge)",
+                plan.mode_hint
+            ),
+            true,
+        );
+    }
+
     let plan_sha = plan.plan_sha256.trim().to_ascii_lowercase();
-    let recomputed_sha =
-        compute_plan_sha256_for_mode(&plan.entries, plan.schema_version, plan.mode_hint)
-            .trim()
-            .to_ascii_lowercase();
+    let recomputed_sha = compute_plan_sha256_for_plan(
+        &plan.entries,
+        plan.schema_version,
+        plan.mode_hint,
+        &plan.created_at_utc,
+    )
+    .trim()
+    .to_ascii_lowercase();
 
     if caller_sha != plan_sha || caller_sha != recomputed_sha {
         return tool_text_result(
@@ -1176,10 +1485,9 @@ fn tool_reclaim_approved_plan(args: &Map<String, Value>, data_dir: Option<&Path>
         );
     }
 
-    let mode = match parse_cleanup_mode(args, plan.mode_hint) {
-        Ok(m) => m,
-        Err(e) => return tool_text_result(e, true),
-    };
+    if let Err(e) = verify_plan_was_issued_by_session(&plan, source_file.as_deref()) {
+        return tool_text_result(e, true);
+    }
 
     // Enforce MCP safety invariants strictly before execution.
     let keep_list = load_keep_list(data_dir);
@@ -1236,8 +1544,9 @@ fn tool_reclaim_approved_plan(args: &Map<String, Value>, data_dir: Option<&Path>
     }
 
     let progress_noop: Option<&fn(usize, usize, &Path)> = None;
-    match execute_cleanup_plan(&plan, mode, true, data_dir, progress_noop) {
+    match execute_cleanup_plan(&plan, plan.mode_hint, true, data_dir, progress_noop) {
         Ok(receipt) => {
+            consume_issued_plan(&plan.plan_sha256);
             let payload = json!({
                 "executed": true,
                 "receipt": receipt
@@ -1471,5 +1780,211 @@ mod tests {
         );
         #[cfg(not(windows))]
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn mcp_enforces_age_floor_recycle_bin_only_no_mode_override_and_session_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        // 1. Rejects older_than = "0s" on preview_cleanup_plan (BR-C1)
+        let zero_age_resp: Value = serde_json::from_str(
+            &handle_mcp_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "preview_cleanup_plan",
+                        "arguments": {
+                            "paths": [ws.to_string_lossy()],
+                            "older_than": "0s"
+                        }
+                    }
+                })
+                .to_string(),
+                Some(&data_dir),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(zero_age_resp["result"]["isError"], Value::Bool(true));
+        assert!(zero_age_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("at least 24h"));
+
+        // 2. Rejects fast_purge on preview_cleanup_plan (BR-C2)
+        let fast_resp: Value = serde_json::from_str(
+            &handle_mcp_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "preview_cleanup_plan",
+                        "arguments": {
+                            "paths": [ws.to_string_lossy()],
+                            "older_than": "14d",
+                            "mode": "fast_purge"
+                        }
+                    }
+                })
+                .to_string(),
+                Some(&data_dir),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fast_resp["result"]["isError"], Value::Bool(true));
+        assert!(fast_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("fast_purge is disabled over MCP"));
+
+        // 3. Rejects validly signed inline plan NOT issued by preview_cleanup_plan in this session (BR-C1)
+        let forged_plan = build_dry_run_plan(&[], CleanupMode::RecycleBin, false).unwrap();
+        let forged_resp: Value = serde_json::from_str(
+            &handle_mcp_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "reclaim_approved_plan",
+                        "arguments": {
+                            "plan": forged_plan,
+                            "plan_sha256": forged_plan.plan_sha256
+                        }
+                    }
+                })
+                .to_string(),
+                Some(&data_dir),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(forged_resp["result"]["isError"], Value::Bool(true));
+        assert!(forged_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not issued by preview_cleanup_plan"));
+
+        // 4. Rejects mode override parameter on reclaim_approved_plan (BR-C2)
+        let mode_override_resp: Value = serde_json::from_str(
+            &handle_mcp_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "reclaim_approved_plan",
+                        "arguments": {
+                            "plan": forged_plan,
+                            "plan_sha256": forged_plan.plan_sha256,
+                            "mode": "fast_purge"
+                        }
+                    }
+                })
+                .to_string(),
+                Some(&data_dir),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mode_override_resp["result"]["isError"], Value::Bool(true));
+        assert!(mode_override_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("override is forbidden"));
+
+        // 5. Rejects arbitrary save_plan_path outside <data_dir>/plans/ (BR-H5)
+        let outside_plan = tmp.path().join("outside_plan.json");
+        assert!(validate_save_plan_path(&outside_plan.to_string_lossy(), Some(&data_dir)).is_err());
+
+        // 6. Confirms tools/list schema omits 'mode' from reclaim_approved_plan
+        let list_resp: Value = serde_json::from_str(
+            &handle_mcp_jsonrpc_message(
+                &json!({"jsonrpc": "2.0", "id": 14, "method": "tools/list"}).to_string(),
+                Some(&data_dir),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let reclaim_tool = list_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "reclaim_approved_plan")
+            .unwrap();
+        assert!(reclaim_tool["inputSchema"]["properties"]
+            .get("mode")
+            .is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_plan_path_allows_scoop_style_symlink_above_data_dir_but_rejects_inside_plans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_persist_data = tmp.path().join("persist").join("buildreap").join("data");
+        fs::create_dir_all(&real_persist_data).unwrap();
+        let app_current = tmp.path().join("apps").join("buildreap").join("current");
+        fs::create_dir_all(&app_current).unwrap();
+        let scoop_data_link = app_current.join("data");
+        std::os::unix::fs::symlink(&real_persist_data, &scoop_data_link).unwrap();
+
+        // Saving through Scoop-style linked `<current>/data/plans/p1.json` MUST succeed!
+        let valid_scoop_plan = scoop_data_link.join("plans").join("p1.json");
+        assert!(validate_save_plan_path(
+            &valid_scoop_plan.to_string_lossy(),
+            Some(&scoop_data_link)
+        )
+        .is_ok());
+
+        // Symlink placed INSIDE `<data_dir>/plans/` escaping elsewhere MUST be rejected!
+        let escape_dir = tmp.path().join("escape_target");
+        fs::create_dir_all(&escape_dir).unwrap();
+        let evil_link = real_persist_data.join("plans").join("evil_sub");
+        std::os::unix::fs::symlink(&escape_dir, &evil_link).unwrap();
+        let escaped_plan = scoop_data_link
+            .join("plans")
+            .join("evil_sub")
+            .join("out.json");
+        assert!(
+            validate_save_plan_path(&escaped_plan.to_string_lossy(), Some(&scoop_data_link))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn strip_prefix_handles_windows_verbatim_prefix_and_mixed_case() {
+        assert_eq!(
+            strip_prefix_normalized_components(
+                Path::new(r"\\?\C:\Users\Alice\scoop\persist\buildreap\data"),
+                Path::new(r"c:\users\alice\scoop\persist\buildreap\data\plans\dry_run.json"),
+            ),
+            Some(vec!["plans".to_string(), "dry_run.json".to_string()])
+        );
+        assert_eq!(
+            strip_prefix_normalized_components(
+                Path::new(r"\\?\UNC\server\share\data"),
+                Path::new(r"\\SERVER\Share\data\plans\sub\p.json"),
+            ),
+            Some(vec![
+                "plans".to_string(),
+                "sub".to_string(),
+                "p.json".to_string()
+            ])
+        );
+        assert_eq!(
+            strip_prefix_normalized_components(
+                Path::new(r"\\?\C:\Users\Alice\data"),
+                Path::new(r"C:\Users\Alice\data_evil\plans\p.json"),
+            ),
+            None
+        );
     }
 }

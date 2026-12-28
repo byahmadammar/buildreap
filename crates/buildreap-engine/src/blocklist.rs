@@ -311,6 +311,7 @@ pub(crate) fn strip_extended_prefix_str(raw: &str) -> Result<String, &'static st
 
 /// Convert a path to a clean normalized string for Windows Win32 display/API comparison
 /// (no `\\?\` prefix, backslashes, no trailing separator except drive root).
+#[cfg(windows)]
 pub(crate) fn normalize_windows_display_path(path: &Path) -> Result<String, &'static str> {
     let raw = path.to_str().ok_or("path is not valid UTF-8")?;
     let stripped = strip_extended_prefix_str(raw)?;
@@ -326,8 +327,9 @@ pub(crate) fn normalize_windows_display_path(path: &Path) -> Result<String, &'st
     Ok(trimmed)
 }
 
-/// Produce a canonical lowercase comparison key for a path.
-/// Strips extended prefixes, unifies separators, removes trailing separators.
+/// Produce a canonical comparison key for a path.
+/// Strips extended prefixes, unifies separators, removes trailing separators, and
+/// normalizes Windows drive/UNC paths case-insensitively on every platform.
 pub(crate) fn normalize_for_comparison(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let unified = raw.replace('/', "\\");
@@ -340,8 +342,13 @@ pub(crate) fn normalize_for_comparison(path: &Path) -> String {
             unified
         };
 
-    #[cfg(windows)]
-    {
+    let looks_windows_path = cfg!(windows)
+        || stripped.starts_with(r"\\")
+        || (stripped.len() >= 2
+            && stripped.as_bytes()[0].is_ascii_alphabetic()
+            && stripped.as_bytes()[1] == b':');
+
+    if looks_windows_path {
         let mut s = stripped.as_str();
         while s.len() > 3 && s.ends_with('\\') {
             s = &s[..s.len() - 1];
@@ -356,10 +363,7 @@ pub(crate) fn normalize_for_comparison(path: &Path) -> String {
         } else {
             lower
         }
-    }
-
-    #[cfg(not(windows))]
-    {
+    } else {
         let mut s = stripped.replace('\\', "/");
         while s.len() > 1 && s.ends_with('/') {
             s.pop();
@@ -493,6 +497,97 @@ fn blocked(path: &Path, reason: impl Into<String>) -> EngineError {
     }
 }
 
+fn verify_allowed_inside_personal_dir(
+    path: &Path,
+    comps: &[String],
+    personal_idx: usize,
+    personal_label: &str,
+) -> Result<(), EngineError> {
+    if comps.len() <= personal_idx + 1 {
+        return Err(blocked(
+            path,
+            format!("personal directory '{}' is protected", personal_label),
+        ));
+    }
+    if comps.len() == personal_idx + 2 {
+        return Err(blocked(
+            path,
+            format!(
+                "direct child inside personal directory '{}' is protected",
+                personal_label
+            ),
+        ));
+    }
+    let last = comps.last().map(String::as_str).unwrap_or("");
+    if !buildreap_core::is_known_project_target_dir(last)
+        || !buildreap_core::matches_verified_project_artifact(path)
+    {
+        return Err(blocked(
+            path,
+            format!(
+                "path inside personal directory '{}' is protected unless it matches a verified build-artifact rule inside an anchored developer project",
+                personal_label
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_home_env_personal_dirs(
+    path: &Path,
+    norm_full: &str,
+    sep: char,
+) -> Result<(), EngineError> {
+    for (var, label) in [("USERPROFILE", "%USERPROFILE%"), ("HOME", "$HOME")] {
+        let Some(val) = std::env::var_os(var) else {
+            continue;
+        };
+        if val.is_empty() {
+            continue;
+        }
+        let home_norm = normalize_for_comparison(Path::new(&val));
+        if home_norm.is_empty() {
+            continue;
+        }
+        if norm_full == home_norm {
+            return Err(blocked(
+                path,
+                format!("exact environment directory {} is protected", label),
+            ));
+        }
+        let prefix = if home_norm.ends_with(sep) {
+            home_norm.clone()
+        } else {
+            format!("{}{}", home_norm, sep)
+        };
+        let Some(rest) = norm_full.strip_prefix(&prefix) else {
+            continue;
+        };
+        let rel: Vec<String> = rest
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase())
+            .collect();
+        if rel.is_empty() {
+            continue;
+        }
+        let first_sub = rel[0].as_str();
+        if (first_sub == "onedrive" || first_sub.starts_with("onedrive - "))
+            && rel
+                .get(1)
+                .is_some_and(|s| BLOCKED_USER_PERSONAL_DIRS.contains(&s.as_str()))
+        {
+            let lbl = format!("{}\\{}", rel[0], rel[1]);
+            verify_allowed_inside_personal_dir(path, &rel, 1, &lbl)?;
+        } else if BLOCKED_USER_PERSONAL_DIRS.contains(&first_sub)
+            || first_sub.starts_with("onedrive - ")
+        {
+            verify_allowed_inside_personal_dir(path, &rel, 0, first_sub)?;
+        }
+    }
+    Ok(())
+}
+
 /// Hardcoded immutable safety blocklist validator.
 /// Ensures BuildReap can never target OS directories, user roots, personal folders,
 /// `.git` internals, source files, lockfiles, shallow paths, or malformed/traversal paths.
@@ -534,11 +629,12 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
         if raw.contains('\0') {
             return Err(blocked(path, "path contains NUL byte"));
         }
-        // If someone passes a Windows-style path in a cross-platform unit test, parse it cleanly
-        if raw.len() >= 3
-            && raw.as_bytes()[0].is_ascii_alphabetic()
-            && raw.as_bytes()[1] == b':'
-            && (raw.as_bytes()[2] == b'\\' || raw.as_bytes()[2] == b'/')
+        // If someone passes a Windows-style drive, extended `\\?\`, device `\\.\`, or UNC `\\` path
+        // in a cross-platform test or plan manifest, parse it with full Windows validation rules.
+        if raw.starts_with(r"\\")
+            || (raw.len() >= 2
+                && raw.as_bytes()[0].is_ascii_alphabetic()
+                && raw.as_bytes()[1] == b':')
         {
             parse_windows_components(raw).map_err(|r| blocked(path, r))?
         } else if let Some(rest) = raw.strip_prefix('/') {
@@ -661,6 +757,7 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
         if let Err(reason) = check_env_exact_blocked(&norm_full, "TMP", "%TMP%") {
             return Err(blocked(path, reason));
         }
+        check_home_env_personal_dirs(path, &norm_full, '\\')?;
 
         // C:\Users\<any>... rules
         if first == "users" {
@@ -671,30 +768,23 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
 
             let user_sub = &comps[2];
 
-            // Top-level personal dirs: C:\Users\<any>\Desktop, Documents, etc.
-            if comps.len() == 3 && BLOCKED_USER_PERSONAL_DIRS.iter().any(|d| user_sub == d) {
-                return Err(blocked(
-                    path,
-                    format!("personal directory '{}' is protected", user_sub),
-                ));
-            }
-
-            // OneDrive Known Folder Move personal roots:
-            // C:\Users\<any>\OneDrive\Desktop, Documents, Pictures, etc.
-            // and C:\Users\<any>\OneDrive - <Org>\Documents, etc.
-            if comps.len() == 4
-                && (user_sub == "onedrive" || user_sub.starts_with("onedrive - "))
-                && BLOCKED_USER_PERSONAL_DIRS
-                    .iter()
-                    .any(|d| comps[3].as_str() == *d)
+            // OneDrive Known Folder Move personal roots & all descendants:
+            // C:\Users\<any>\OneDrive\Desktop\..., Documents\..., Pictures\..., etc.
+            // and C:\Users\<any>\OneDrive - <Org>\Documents\..., etc.
+            if (user_sub == "onedrive" || user_sub.starts_with("onedrive - "))
+                && comps
+                    .get(3)
+                    .is_some_and(|s| BLOCKED_USER_PERSONAL_DIRS.contains(&s.as_str()))
             {
-                return Err(blocked(
-                    path,
-                    format!(
-                        "OneDrive personal directory '{}\\{}' is protected",
-                        user_sub, comps[3]
-                    ),
-                ));
+                let label = format!("{}\\{}", user_sub, comps[3]);
+                verify_allowed_inside_personal_dir(path, &comps, 3, &label)?;
+            } else if BLOCKED_USER_PERSONAL_DIRS.iter().any(|d| user_sub == d)
+                || user_sub.starts_with("onedrive - ")
+            {
+                // Personal directories (Desktop, Documents, Downloads, Pictures, Videos, Music,
+                // OneDrive, Dropbox, etc.) at ALL depths >= 3 unless matching a verified
+                // build-artifact rule inside an anchored developer project!
+                verify_allowed_inside_personal_dir(path, &comps, 2, user_sub)?;
             }
 
             // Sensitive credential dirs: .ssh, .gnupg, .aws, .kube, .azure, .gcloud, .docker (root or contents)
@@ -788,7 +878,7 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
             }
         }
     } else {
-        // Basic Unix root protection
+        // Unix root & user personal directory protection
         const BLOCKED_UNIX: &[&str] = &[
             "bin", "boot", "dev", "etc", "lib", "lib64", "proc", "root", "run", "sbin", "sys",
             "usr", "var",
@@ -798,6 +888,28 @@ pub fn validate_path_not_blocked(path: &Path) -> Result<(), EngineError> {
                 path,
                 format!("system directory '/{}' is protected", first),
             ));
+        }
+
+        let norm_unix = normalize_for_comparison(path);
+        check_home_env_personal_dirs(path, &norm_unix, '/')?;
+
+        if first == "home" || first == "users" {
+            if comps.len() == 2 {
+                return Err(blocked(path, "user home root directory is protected"));
+            }
+            let user_sub = &comps[2];
+            if BLOCKED_USER_PERSONAL_DIRS.iter().any(|d| user_sub == d) {
+                verify_allowed_inside_personal_dir(path, &comps, 2, user_sub)?;
+            }
+            if comps.len() == 3 && BLOCKED_USER_TOOL_ROOT_DIRS.iter().any(|d| user_sub == d) {
+                return Err(blocked(
+                    path,
+                    format!(
+                        "user tool/config root directory '{}' is protected",
+                        user_sub
+                    ),
+                ));
+            }
         }
     }
 

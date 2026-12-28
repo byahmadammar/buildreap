@@ -126,7 +126,7 @@ pub struct BuildReapApp {
     rescan_pending: bool,
     scan_rx: Option<Receiver<ScanMsg>>,
     scan_progress: Option<ScanProgress>,
-    scan_report: Option<ScanReport>,
+    scan_report: Option<Arc<ScanReport>>,
     scan_started_at: Option<Instant>,
     drive_info: Option<DriveSpaceInfo>,
 
@@ -327,7 +327,7 @@ impl BuildReapApp {
                         .or_else(|| report.items.first())
                         .map(|i| i.id.clone());
                 }
-                self.scan_report = Some(report);
+                self.scan_report = Some(Arc::new(report));
                 self.refresh_drive_info();
                 if self.rescan_pending {
                     self.rescan_pending = false;
@@ -418,6 +418,13 @@ impl BuildReapApp {
     }
 
     fn open_dry_run_modal(&mut self) {
+        if let Some(ref warn) = self.keep_list.warning {
+            self.status_error = Some(format!(
+                "Refusing cleanup while keep_list.json is unreadable or corrupt: {}",
+                warn
+            ));
+            return;
+        }
         self.status_error = None;
         let selected = self.selected_items();
         if selected.is_empty() {
@@ -442,10 +449,18 @@ impl BuildReapApp {
         if self.executing {
             return;
         }
+        if let Some(ref warn) = self.keep_list.warning {
+            self.status_error = Some(format!(
+                "Refusing cleanup while keep_list.json is unreadable or corrupt: {}",
+                warn
+            ));
+            return;
+        }
         let Some(plan) = self.pending_plan.clone() else {
             return;
         };
-        let mode = self.cleanup_mode;
+        // Always execute strictly in the mode the plan was cryptographically signed for (`BR-C2`).
+        let mode = plan.mode_hint;
         let require_safe_stale_only = plan
             .entries
             .iter()
@@ -513,7 +528,8 @@ impl BuildReapApp {
                 Ok(updated) => {
                     self.keep_list = updated;
                     self.status_notice = Some(format!("Pinned: {}", target.display()));
-                    if let Some(report) = &mut self.scan_report {
+                    if let Some(report_arc) = &mut self.scan_report {
+                        let report = Arc::make_mut(report_arc);
                         for row in &mut report.items {
                             let covered = is_path_pinned(&row.path, &self.keep_list)
                                 || row
@@ -955,7 +971,11 @@ impl BuildReapApp {
                                 }
                                 self.add_root_input.clear();
                                 self.refresh_drive_info();
-                                self.start_scan();
+                                if self.scanning {
+                                    self.rescan_pending = true;
+                                } else {
+                                    self.start_scan();
+                                }
                             }
                         }
                     });
@@ -1052,7 +1072,10 @@ impl BuildReapApp {
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can_act = selected_count > 0 && !self.scanning && !self.executing;
+                        let can_act = selected_count > 0
+                            && !self.scanning
+                            && !self.executing
+                            && self.keep_list.warning.is_none();
 
                         let reclaim_btn = egui::Button::new(
                             RichText::new(self.t(s.reclaim_btn))
@@ -1169,7 +1192,24 @@ impl BuildReapApp {
         // Full-width Drive Free-Space stacked bar
         self.render_drive_space_bar(ui, selected_bytes);
 
-        // Live scan progress / execution / receipt / alert banners
+        // Live keep-list corruption / scan progress / execution / receipt / alert banners
+        if let Some(ref warn) = self.keep_list.warning {
+            ui.add_space(5.0);
+            theme::tinted_frame(Palette::CRIMSON_SOFT, Palette::CRIMSON).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("!").strong().color(Palette::CRIMSON));
+                    ui.label(
+                        RichText::new(format!(
+                            "keep_list.json is unreadable or corrupt — cleanup is disabled until fixed: {}",
+                            warn
+                        ))
+                        .size(12.0)
+                        .strong()
+                        .color(Palette::CRIMSON),
+                    );
+                });
+            });
+        }
         if self.scanning {
             ui.add_space(5.0);
             self.render_scan_progress_banner(ui);
@@ -1281,12 +1321,15 @@ impl BuildReapApp {
                         .corner_radius(CornerRadius::same(6));
                         if ui.add(select_safe_btn).clicked() {
                             self.selected_ids.clear();
+                            let visible = self.filtered_indices();
                             if let Some(report) = &self.scan_report {
-                                for item in &report.items {
-                                    if item.safety == SafetyClass::SafeStale
-                                        && !item.is_reparse_root
-                                    {
-                                        self.selected_ids.insert(item.id.clone());
+                                for idx in visible {
+                                    if let Some(item) = report.items.get(idx) {
+                                        if item.safety == SafetyClass::SafeStale
+                                            && !item.is_reparse_root
+                                        {
+                                            self.selected_ids.insert(item.id.clone());
+                                        }
                                     }
                                 }
                             }
@@ -2601,7 +2644,7 @@ impl BuildReapApp {
                         }
                         if plan.entries.is_empty() {
                             ui.label(
-                                RichText::new("Dry-run plan ready (0 entries in stub mode).")
+                                RichText::new("Dry-run plan ready (0 entries selected).")
                                     .size(11.5)
                                     .color(Palette::TEXT_MUTED),
                             );

@@ -1,4 +1,4 @@
-use crate::blocklist::{normalize_for_comparison, normalize_windows_display_path};
+use crate::blocklist::normalize_for_comparison;
 use crate::{portable_data_dir, EngineError, KeepEntry, KeepList};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(windows)]
 fn to_win32_fs_path(path: &Path) -> PathBuf {
+    use crate::blocklist::normalize_windows_display_path;
     let raw = path.to_string_lossy();
     if raw.starts_with(r"\\?\") {
         return PathBuf::from(raw.replace('/', "\\"));

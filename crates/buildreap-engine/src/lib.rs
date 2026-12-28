@@ -14,12 +14,13 @@ pub use keep_list::{
     ResolvedKeepList,
 };
 pub use plan::{
-    build_dry_run_plan, compute_plan_sha256, compute_plan_sha256_for_mode, execute_cleanup_plan,
-    load_and_verify_plan_file, save_plan_to_file, verify_plan_integrity,
+    build_dry_run_plan, compute_plan_sha256, compute_plan_sha256_for_mode,
+    compute_plan_sha256_for_plan, execute_cleanup_plan, load_and_verify_plan_file,
+    save_plan_to_file, verify_plan_integrity, DEFAULT_PLAN_TTL_SECS,
 };
 pub use toctou_win32::{
     capture_root_identity, query_free_space, resolve_final_target_path,
-    verify_ancestor_chain_no_escape, verify_anchor_still_present,
+    verify_ancestor_chain_no_escape, verify_anchor_still_present, PurgeOutcome,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,17 +373,46 @@ mod tests {
         let h2 = compute_plan_sha256(&[e2, e1.clone()], 1);
         assert_eq!(h1, h2);
 
+        let now_rfc3339 = chrono::Utc::now().to_rfc3339();
         let mut plan = CleanupPlan {
             schema_version: 1,
-            created_at_utc: "2026-01-01T00:00:00Z".to_string(),
+            created_at_utc: now_rfc3339.clone(),
             mode_hint: CleanupMode::RecycleBin,
             total_expected_reclaimable_bytes: 100,
             entries: vec![e1],
             plan_sha256: compute_plan_sha256(&[], 1),
         };
-        plan.plan_sha256 =
-            compute_plan_sha256_for_mode(&plan.entries, plan.schema_version, plan.mode_hint);
+        plan.plan_sha256 = compute_plan_sha256_for_plan(
+            &plan.entries,
+            plan.schema_version,
+            plan.mode_hint,
+            &plan.created_at_utc,
+        );
         assert!(verify_plan_integrity(&plan, true, Some(tmp.path())).is_ok());
+
+        // Tampering created_at_utc without re-signing must fail InvalidPlanHash!
+        let mut bad_ts = plan.clone();
+        bad_ts.created_at_utc = "2099-01-01T00:00:00Z".to_string();
+        assert!(matches!(
+            verify_plan_integrity(&bad_ts, true, Some(tmp.path())),
+            Err(EngineError::InvalidPlanHash { .. })
+        ));
+
+        // Even a validly re-signed expired plan (>24h old) must fail ConfigError!
+        let mut expired = plan.clone();
+        expired.created_at_utc = (chrono::Utc::now()
+            - chrono::Duration::seconds(DEFAULT_PLAN_TTL_SECS + 60))
+        .to_rfc3339();
+        expired.plan_sha256 = compute_plan_sha256_for_plan(
+            &expired.entries,
+            expired.schema_version,
+            expired.mode_hint,
+            &expired.created_at_utc,
+        );
+        assert!(matches!(
+            verify_plan_integrity(&expired, true, Some(tmp.path())),
+            Err(EngineError::ConfigError(_))
+        ));
 
         // Single-character hash tamper must fail
         let mut chars: Vec<char> = plan.plan_sha256.chars().collect();
@@ -871,8 +901,14 @@ mod tests {
 
         let mut plan3 =
             build_dry_run_plan(&[make_cand(&p3, &t3)], CleanupMode::FastPurge, false).unwrap();
-        // Simulate a plan created 2 minutes before the developer edited src/lib.rs.
+        // Simulate a validly signed plan created 2 minutes before the developer edited src/lib.rs.
         plan3.created_at_utc = (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+        plan3.plan_sha256 = compute_plan_sha256_for_plan(
+            &plan3.entries,
+            plan3.schema_version,
+            plan3.mode_hint,
+            &plan3.created_at_utc,
+        );
         fs::write(p3.join("src/lib.rs"), "pub fn v2_active_edit() {}").unwrap();
 
         let r3 = execute_cleanup_plan(
@@ -1018,6 +1054,280 @@ mod tests {
             leftovers.is_empty(),
             "atomic keep_list persistence must not leave stray temp files: {:?}",
             leftovers
+        );
+    }
+
+    #[test]
+    fn mode_escalation_from_recycle_bin_to_fast_purge_is_blocked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let proj = tmp.path().join("app");
+        let target = proj.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(proj.join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+        fs::write(target.join("artifact.bin"), vec![1u8; 256]).unwrap();
+
+        let cand = dummy_candidate(target.clone(), Some(proj), SafetyClass::SafeStale);
+        let plan = build_dry_run_plan(&[cand], CleanupMode::RecycleBin, false).unwrap();
+
+        let escalation = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+            &plan,
+            CleanupMode::FastPurge,
+            true,
+            Some(&data_dir),
+            None,
+        );
+        assert!(
+            matches!(escalation, Err(EngineError::ConfigError(_))),
+            "expected ConfigError blocking RecycleBin->FastPurge escalation, got {:?}",
+            escalation
+        );
+        assert!(target.exists(), "target must survive rejected escalation");
+    }
+
+    #[test]
+    fn blocklist_protects_personal_dirs_at_all_depths_and_rejects_forged_none_project_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        for p in [
+            r"C:\Users\alice\Documents\Clients\ACME\invoices",
+            r"C:\Users\alice\Desktop\Tax2026\receipts\scan",
+            r"C:\Users\alice\Pictures\Family\2025\trip",
+            r"C:\Users\alice\Downloads\archive\extracted\target",
+            r"C:\Users\alice\OneDrive\Documents\Work\notes",
+            r"C:\Users\alice\OneDrive - Acme Corp\Desktop\Drafts\v1",
+            "/home/alice/Documents/Projects/secret/data",
+            "/home/alice/Desktop/notes/sub/folder",
+        ] {
+            assert!(
+                matches!(
+                    validate_path_not_blocked(Path::new(p)),
+                    Err(EngineError::BlockedPath { .. })
+                ),
+                "personal dir descendant MUST be blocked: {}",
+                p
+            );
+        }
+
+        let arbitrary = tmp.path().join("random_data_dir");
+        fs::create_dir_all(&arbitrary).unwrap();
+        fs::write(arbitrary.join("important.bin"), b"keep me").unwrap();
+        let forged_none = PlanEntry {
+            path: arbitrary,
+            project_root: None,
+            rule_id: "rust-cargo-target".to_string(),
+            anchor_proof: "none".to_string(),
+            safety: SafetyClass::SafeStale,
+            expected_reclaimable_bytes: 7,
+            expected_logical_bytes: 7,
+            file_count: 1,
+            root_mtime_nanos: 0,
+            root_file_id: None,
+            is_reparse_point: false,
+            rebuild_command: "none".to_string(),
+        };
+        assert!(matches!(
+            verify_anchor_still_present(&forged_none),
+            Err(EngineError::ToctouMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn recycle_bin_utf16_length_and_capacity_policy_guards() {
+        use crate::toctou_win32::{
+            evaluate_recycle_bin_safety, path_utf16_code_units, RecycleBinVolumePolicy,
+            RECYCLE_BIN_ROOT_MAX_UTF16,
+        };
+
+        // 130 Arabic characters = 260 UTF-8 bytes, but only 130 UTF-16 code units (< 248).
+        let arabic_path = format!(r"C:\{}", "م".repeat(130));
+        assert!(arabic_path.len() > RECYCLE_BIN_ROOT_MAX_UTF16);
+        assert!(path_utf16_code_units(&arabic_path) < RECYCLE_BIN_ROOT_MAX_UTF16);
+
+        let ok_policy = RecycleBinVolumePolicy {
+            is_fixed_drive: true,
+            no_recycle_files_policy: false,
+            nuke_on_delete: false,
+            max_capacity_bytes: 10 * 1024 * 1024 * 1024,
+            current_used_bytes: 1024 * 1024 * 1024,
+            free_disk_bytes: 50 * 1024 * 1024 * 1024,
+        };
+        assert!(evaluate_recycle_bin_safety(100 * 1024 * 1024, &ok_policy).is_ok());
+        assert!(evaluate_recycle_bin_safety(9 * 1024 * 1024 * 1024, &ok_policy).is_err());
+        assert!(evaluate_recycle_bin_safety(
+            1024,
+            &RecycleBinVolumePolicy {
+                is_fixed_drive: false,
+                ..ok_policy
+            }
+        )
+        .is_err());
+        assert!(evaluate_recycle_bin_safety(
+            1024,
+            &RecycleBinVolumePolicy {
+                nuke_on_delete: true,
+                ..ok_policy
+            }
+        )
+        .is_err());
+        assert!(evaluate_recycle_bin_safety(
+            1024,
+            &RecycleBinVolumePolicy {
+                no_recycle_files_policy: true,
+                ..ok_policy
+            }
+        )
+        .is_err());
+        assert!(evaluate_recycle_bin_safety(
+            1024,
+            &RecycleBinVolumePolicy {
+                max_capacity_bytes: 0,
+                ..ok_policy
+            }
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_fast_purge_reports_removed_files_and_bytes_on_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let proj = tmp.path().join("partial_proj");
+        let target = proj.join("target");
+        let ro_sub = target.join("ro_sub");
+        fs::create_dir_all(&ro_sub).unwrap();
+        fs::write(proj.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+        fs::write(target.join("removable.bin"), vec![7u8; 512]).unwrap();
+        fs::write(ro_sub.join("stuck.bin"), vec![9u8; 256]).unwrap();
+
+        let cand = dummy_candidate(target.clone(), Some(proj), SafetyClass::SafeStale);
+        let plan = build_dry_run_plan(&[cand], CleanupMode::FastPurge, false).unwrap();
+
+        // Make ro_sub read-only (0o500) so removing stuck.bin fails after removable.bin is deleted.
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o500)).unwrap();
+        let receipt = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+            &plan,
+            CleanupMode::FastPurge,
+            true,
+            Some(&data_dir),
+            None,
+        )
+        .unwrap();
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(receipt.failed_count, 1);
+        assert_eq!(receipt.succeeded_count, 0);
+        let res = &receipt.results[0];
+        assert!(!res.succeeded);
+        assert_eq!(
+            res.files_removed, 1,
+            "expected 1 deleted file reported: {:?}",
+            res
+        );
+        assert!(res.bytes_reclaimed_estimate >= 512, "got {:?}", res);
+        assert!(res.message.contains("partial FastPurge"), "got {:?}", res);
+    }
+
+    #[test]
+    fn utf8_unc_plan_path_does_not_panic_and_forged_ai_weights_and_mixed_plan_are_shielded() {
+        // 1. Byte-index 10 inside multi-byte Arabic 'م' in `\\?\UNC\aمجلد\share\plan.json` must never panic!
+        let err = load_and_verify_plan_file(Path::new(r"\\?\UNC\aمجلد\share\plan.json"));
+        assert!(err.is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // 2. Forged SafeStale downloaded AI weight entries must be rejected when require_safe_stale_only=true!
+        for (rule_id, rel) in [
+            ("ai-huggingface-model", "hf/models--org--m"),
+            ("ai-lm-studio-gguf", "lmstudio/qwen"),
+            ("ai-ollama-models", "ollama/models"),
+        ] {
+            let p = tmp.path().join(rel);
+            fs::create_dir_all(&p).unwrap();
+            let entry = PlanEntry {
+                path: p,
+                project_root: None,
+                rule_id: rule_id.to_string(),
+                anchor_proof: "forged".to_string(),
+                safety: SafetyClass::SafeStale,
+                expected_reclaimable_bytes: 0,
+                expected_logical_bytes: 0,
+                file_count: 0,
+                root_mtime_nanos: 0,
+                root_file_id: None,
+                is_reparse_point: false,
+                rebuild_command: "none".to_string(),
+            };
+            let created = chrono::Utc::now().to_rfc3339();
+            let sha = compute_plan_sha256_for_plan(
+                std::slice::from_ref(&entry),
+                1,
+                CleanupMode::RecycleBin,
+                &created,
+            );
+            let plan = CleanupPlan {
+                schema_version: 1,
+                created_at_utc: created,
+                mode_hint: CleanupMode::RecycleBin,
+                total_expected_reclaimable_bytes: 0,
+                entries: vec![entry],
+                plan_sha256: sha,
+            };
+            assert!(
+                matches!(
+                    verify_plan_integrity(&plan, true, Some(&data_dir)),
+                    Err(EngineError::LockedOrUnsafe { .. })
+                ),
+                "forged SafeStale '{}' MUST be rejected",
+                rule_id
+            );
+        }
+
+        // 3. Mixed plan (SafeStale target + ReviewFirst entry => require_safe_stale_only=false)
+        //    must STILL reject SafeStale target if post-plan source edit occurred!
+        let proj = tmp.path().join("mixed_rust");
+        let target = proj.join("target");
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(proj.join("Cargo.toml"), "[package]\nname = \"m\"\n").unwrap();
+        fs::write(proj.join("src/lib.rs"), "pub fn v1() {}\n").unwrap();
+        fs::write(target.join("a.bin"), b"keep").unwrap();
+
+        let other = tmp.path().join("mixed_review");
+        let other_target = other.join("target");
+        fs::create_dir_all(&other_target).unwrap();
+        fs::write(other.join("Cargo.toml"), "[package]\nname = \"r\"\n").unwrap();
+
+        let safe_cand = dummy_candidate(target.clone(), Some(proj.clone()), SafetyClass::SafeStale);
+        let review_cand = dummy_candidate(other_target, Some(other), SafetyClass::ReviewFirst);
+        let mut mixed_plan =
+            build_dry_run_plan(&[safe_cand, review_cand], CleanupMode::FastPurge, true).unwrap();
+        mixed_plan.created_at_utc =
+            (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+        mixed_plan.plan_sha256 = compute_plan_sha256_for_plan(
+            &mixed_plan.entries,
+            mixed_plan.schema_version,
+            mixed_plan.mode_hint,
+            &mixed_plan.created_at_utc,
+        );
+        // Edit source file AFTER plan creation
+        fs::write(proj.join("src/lib.rs"), "pub fn v2_after_plan() {}\n").unwrap();
+        let receipt = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+            &mixed_plan,
+            CleanupMode::FastPurge,
+            false,
+            Some(&data_dir),
+            None,
+        )
+        .unwrap();
+        assert!(
+            target.join("a.bin").exists(),
+            "SafeStale target in mixed plan must survive post-plan source edit! receipt={:?}",
+            receipt
         );
     }
 }

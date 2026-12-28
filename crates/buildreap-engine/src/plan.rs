@@ -22,6 +22,10 @@ use std::time::Instant;
 
 const PLAN_SCHEMA_VERSION: u32 = 1;
 const MAX_PLAN_FILE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB cap for plan JSON files
+/// Maximum age (24 hours) of a dry-run cleanup plan before re-scanning is required.
+pub const DEFAULT_PLAN_TTL_SECS: i64 = 24 * 3600;
+/// Maximum allowed future clock skew (5 minutes) on `plan.created_at_utc`.
+const MAX_FUTURE_SKEW_SECS: i64 = 300;
 
 fn norm_path_is_ancestor_or_eq(ancestor_norm: &str, child_norm: &str) -> bool {
     if ancestor_norm == child_norm {
@@ -158,11 +162,14 @@ fn check_entry_not_pinned(
     Ok(())
 }
 
-/// Deterministic SHA-256 over `schema_version`, `mode_hint`, and canonically path-sorted `entries`.
-pub fn compute_plan_sha256_for_mode(
+/// Deterministic SHA-256 over `schema_version`, `mode_hint`, `created_at_utc`, and canonically
+/// path-sorted `entries` so neither `mode_hint` nor `created_at_utc` can be tampered without
+/// breaking the plan signature (`InvalidPlanHash`).
+pub fn compute_plan_sha256_for_plan(
     entries: &[PlanEntry],
     schema_version: u32,
     mode_hint: CleanupMode,
+    created_at_utc: &str,
 ) -> String {
     let mut sorted: Vec<&PlanEntry> = entries.iter().collect();
     sorted.sort_by(|a, b| {
@@ -175,7 +182,13 @@ pub fn compute_plan_sha256_for_mode(
     hasher.update(schema_version.to_le_bytes());
     if mode_hint == CleanupMode::FastPurge {
         hasher.update(b"mode:fast_purge\0");
+    } else {
+        hasher.update(b"mode:recycle_bin\0");
     }
+    hasher.update(b"created:");
+    hasher.update((created_at_utc.len() as u64).to_le_bytes());
+    hasher.update(created_at_utc.as_bytes());
+    hasher.update(b"\0");
     match serde_json::to_vec(&sorted) {
         Ok(json) => hasher.update(&json),
         Err(_) => {
@@ -215,10 +228,45 @@ pub fn compute_plan_sha256_for_mode(
     out
 }
 
+/// Deterministic SHA-256 over `schema_version`, `mode_hint`, and canonically path-sorted `entries`
+/// (with empty `created_at_utc` for order-independence unit checks).
+pub fn compute_plan_sha256_for_mode(
+    entries: &[PlanEntry],
+    schema_version: u32,
+    mode_hint: CleanupMode,
+) -> String {
+    compute_plan_sha256_for_plan(entries, schema_version, mode_hint, "")
+}
+
 /// Deterministic SHA-256 over `schema_version` and canonically path-sorted `entries`
 /// (for default `CleanupMode::RecycleBin` plans).
 pub fn compute_plan_sha256(entries: &[PlanEntry], schema_version: u32) -> String {
-    compute_plan_sha256_for_mode(entries, schema_version, CleanupMode::RecycleBin)
+    compute_plan_sha256_for_plan(entries, schema_version, CleanupMode::RecycleBin, "")
+}
+
+fn verify_plan_timestamp_not_expired(created_at_utc: &str) -> Result<i64, EngineError> {
+    let dt = chrono::DateTime::parse_from_rfc3339(created_at_utc).map_err(|e| {
+        EngineError::ConfigError(format!(
+            "plan created_at_utc '{}' is not a valid RFC 3339 timestamp: {}",
+            created_at_utc, e
+        ))
+    })?;
+    let ts = dt.timestamp();
+    let now = chrono::Utc::now().timestamp();
+    if ts > now.saturating_add(MAX_FUTURE_SKEW_SECS) {
+        return Err(EngineError::ConfigError(format!(
+            "plan created_at_utc '{}' is in the future (>{}s clock skew); generate a fresh dry-run plan",
+            created_at_utc, MAX_FUTURE_SKEW_SECS
+        )));
+    }
+    let age_secs = now.saturating_sub(ts);
+    if age_secs > DEFAULT_PLAN_TTL_SECS {
+        return Err(EngineError::ConfigError(format!(
+            "cleanup plan has expired ({}s old > {}s TTL); run a fresh scan and dry-run plan",
+            age_secs, DEFAULT_PLAN_TTL_SECS
+        )));
+    }
+    Ok(ts)
 }
 
 /// Build a cryptographically signed dry-run plan manifest from scanned candidates.
@@ -307,11 +355,13 @@ pub fn build_dry_run_plan(
     let total_expected_reclaimable_bytes = entries.iter().fold(0u64, |acc, e| {
         acc.saturating_add(e.expected_reclaimable_bytes)
     });
-    let plan_sha256 = compute_plan_sha256_for_mode(&entries, PLAN_SCHEMA_VERSION, mode_hint);
+    let created_at_utc = chrono::Utc::now().to_rfc3339();
+    let plan_sha256 =
+        compute_plan_sha256_for_plan(&entries, PLAN_SCHEMA_VERSION, mode_hint, &created_at_utc);
 
     Ok(CleanupPlan {
         schema_version: PLAN_SCHEMA_VERSION,
-        created_at_utc: chrono::Utc::now().to_rfc3339(),
+        created_at_utc,
         mode_hint,
         total_expected_reclaimable_bytes,
         entries,
@@ -333,7 +383,7 @@ pub fn load_and_verify_plan_file(plan_path: &Path) -> Result<CleanupPlan, Engine
         || raw_str.starts_with(r"\\??\")
         || (raw_str.len() >= 10
             && raw_str.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\unc\")
-            && matches!(&raw_str[8..10], r".\" | r"?\"))
+            && matches!(&raw_str.as_bytes()[8..10], br".\" | br"?\"))
     {
         return Err(EngineError::BlockedPath {
             path: plan_path.to_path_buf(),
@@ -449,13 +499,20 @@ pub fn load_and_verify_plan_file(plan_path: &Path) -> Result<CleanupPlan, Engine
         )));
     }
 
-    let actual = compute_plan_sha256_for_mode(&plan.entries, plan.schema_version, plan.mode_hint);
+    let actual = compute_plan_sha256_for_plan(
+        &plan.entries,
+        plan.schema_version,
+        plan.mode_hint,
+        &plan.created_at_utc,
+    );
     if actual != plan.plan_sha256.to_ascii_lowercase() {
         return Err(EngineError::InvalidPlanHash {
             expected: plan.plan_sha256,
             actual,
         });
     }
+
+    verify_plan_timestamp_not_expired(&plan.created_at_utc)?;
 
     let computed_total = plan.entries.iter().fold(0u64, |acc, e| {
         acc.saturating_add(e.expected_reclaimable_bytes)
@@ -470,9 +527,9 @@ pub fn load_and_verify_plan_file(plan_path: &Path) -> Result<CleanupPlan, Engine
     Ok(plan)
 }
 
-/// Verify cryptographic plan hash, schema version, blocklist safety, safety classes, reparse flags,
-/// duplicate/overlap freedom, dry-run byte sum, and live `keep_list.json` pins (including resolved
-/// canonical paths, protecting folders pinned *after* plan creation).
+/// Verify cryptographic plan hash, schema version, TTL expiry, blocklist safety, safety classes,
+/// reparse flags, duplicate/overlap freedom, dry-run byte sum, and live `keep_list.json` pins
+/// (including resolved canonical paths, protecting folders pinned *after* plan creation).
 pub fn verify_plan_integrity(
     plan: &CleanupPlan,
     require_safe_stale_only: bool,
@@ -485,13 +542,20 @@ pub fn verify_plan_integrity(
         )));
     }
 
-    let actual = compute_plan_sha256_for_mode(&plan.entries, plan.schema_version, plan.mode_hint);
+    let actual = compute_plan_sha256_for_plan(
+        &plan.entries,
+        plan.schema_version,
+        plan.mode_hint,
+        &plan.created_at_utc,
+    );
     if actual != plan.plan_sha256.to_ascii_lowercase() {
         return Err(EngineError::InvalidPlanHash {
             expected: plan.plan_sha256.clone(),
             actual,
         });
     }
+
+    verify_plan_timestamp_not_expired(&plan.created_at_utc)?;
 
     let keep_list = load_keep_list(data_dir);
     if let Some(ref warn) = keep_list.warning {
@@ -540,6 +604,34 @@ pub fn verify_plan_integrity(
                     reason: "ReviewFirst entry rejected when require_safe_stale_only is enabled"
                         .to_string(),
                 });
+            }
+            SafetyClass::SafeStale if require_safe_stale_only => {
+                let is_ollama_orphan_blob = entry.rule_id == "ai-ollama-models"
+                    && entry
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("sha256-"))
+                    && entry
+                        .path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("blobs"));
+                if matches!(
+                    entry.rule_id.as_str(),
+                    "ai-huggingface-model" | "ai-lm-studio-gguf"
+                ) || (entry.rule_id == "ai-ollama-models" && !is_ollama_orphan_blob)
+                {
+                    return Err(EngineError::LockedOrUnsafe {
+                        path: entry.path.clone(),
+                        safety: SafetyClass::ReviewFirst,
+                        reason: format!(
+                            "downloaded AI model weight rule '{}' cannot be marked SafeStale when require_safe_stale_only is enabled",
+                            entry.rule_id
+                        ),
+                    });
+                }
             }
             _ => {}
         }
@@ -675,6 +767,13 @@ pub fn execute_cleanup_plan<F: Fn(usize, usize, &Path) + Send + Sync>(
     data_dir: Option<&Path>,
     on_progress: Option<&F>,
 ) -> Result<CleanupReceipt, EngineError> {
+    if mode != plan.mode_hint {
+        return Err(EngineError::ConfigError(format!(
+            "cleanup mode mismatch: plan was signed for {:?} and cannot be executed as {:?} (mode escalation is forbidden; generate a fresh dry-run plan for {:?})",
+            plan.mode_hint, mode, mode
+        )));
+    }
+
     if mode == CleanupMode::RecycleBin {
         if let Some(unc_entry) = plan.entries.iter().find(|e| is_unc_path(&e.path)) {
             return Err(EngineError::ConfigError(format!(
@@ -750,13 +849,24 @@ pub fn execute_cleanup_plan<F: Fn(usize, usize, &Path) + Send + Sync>(
             continue;
         }
 
-        // Re-check Active-Project Shield right before deletion: lockfiles and post-plan edits.
+        // Re-check Active-Project Shield right before deletion: lockfiles, active processes,
+        // dirty Git state, and post-plan source edits.
         let ecosystem = buildreap_core::builtin_rules()
             .iter()
             .find(|r| r.id == entry.rule_id)
             .map(|r| r.ecosystem)
             .unwrap_or("");
-        if let Some(lock_reason) = buildreap_core::probe_candidate_locks(&entry.path, ecosystem) {
+        let proc_snapshot = buildreap_core::ActiveProcessSnapshot::capture();
+        let active_lock = buildreap_core::probe_candidate_locks(&entry.path, ecosystem)
+            .or_else(|| proc_snapshot.find_in_tree_lock(&entry.path, entry.project_root.as_deref()))
+            .or_else(|| {
+                if entry.rule_id == "ai-ollama-models" {
+                    proc_snapshot.find_ollama_serving()
+                } else {
+                    None
+                }
+            });
+        if let Some(lock_reason) = active_lock {
             failed_count += 1;
             results.push(EntryResult {
                 path: entry.path.clone(),
@@ -765,14 +875,36 @@ pub fn execute_cleanup_plan<F: Fn(usize, usize, &Path) + Send + Sync>(
                 bytes_reclaimed_estimate: 0,
                 files_removed: 0,
                 message: format!(
-                    "rejected before execution: active build lock detected ({})",
+                    "rejected before execution: active build lock/process detected ({})",
                     lock_reason
                 ),
             });
             continue;
         }
-        if require_safe_stale_only {
-            if let (Some(ref root), Some(plan_ts)) = (&entry.project_root, plan_created_epoch) {
+        if let Some(ref root) = entry.project_root {
+            if require_safe_stale_only || entry.safety == SafetyClass::SafeStale {
+                match buildreap_core::check_git_dirty_status(root) {
+                    buildreap_core::GitRepoStatus::Dirty { detail, .. }
+                    | buildreap_core::GitRepoStatus::Uncertain { detail, .. } => {
+                        failed_count += 1;
+                        results.push(EntryResult {
+                            path: entry.path.clone(),
+                            succeeded: false,
+                            skipped_or_rejected: true,
+                            bytes_reclaimed_estimate: 0,
+                            files_removed: 0,
+                            message: format!(
+                                "rejected before execution: Git repository became dirty or uncertain ({})",
+                                detail
+                            ),
+                        });
+                        continue;
+                    }
+                    buildreap_core::GitRepoStatus::NotGitRepo
+                    | buildreap_core::GitRepoStatus::Clean { .. } => {}
+                }
+            }
+            if let Some(plan_ts) = plan_created_epoch {
                 let (activity_secs, activity_src) =
                     buildreap_core::compute_project_activity_epoch_secs(root);
                 if activity_secs > plan_ts {
@@ -793,49 +925,95 @@ pub fn execute_cleanup_plan<F: Fn(usize, usize, &Path) + Send + Sync>(
             }
         }
 
-        let exec_res = match mode {
-            CleanupMode::FastPurge => fast_purge_entry(entry),
-            CleanupMode::RecycleBin => recycle_bin_entry(entry),
-        };
-
-        match exec_res {
-            Ok((files_removed, stubs_unlinked)) => {
-                succeeded_count += 1;
-                let msg = if stubs_unlinked > 0 {
-                    format!(
-                        "{:?} succeeded (unlinked {} reparse stub(s) safely without following)",
-                        mode, stubs_unlinked
-                    )
+        match mode {
+            CleanupMode::FastPurge => {
+                let outcome = fast_purge_entry(entry);
+                if let Some(err) = outcome.error {
+                    failed_count += 1;
+                    let skipped_or_rejected = outcome.files_removed == 0
+                        && outcome.stubs_unlinked == 0
+                        && matches!(
+                            err,
+                            EngineError::BlockedPath { .. }
+                                | EngineError::LockedOrUnsafe { .. }
+                                | EngineError::ToctouMismatch { .. }
+                                | EngineError::ReparseEscapeRejected { .. }
+                        );
+                    let message = if outcome.files_removed > 0 || outcome.stubs_unlinked > 0 {
+                        format!(
+                            "partial FastPurge (removed {} file(s), {} stub(s), {} bytes before error): {}",
+                            outcome.files_removed, outcome.stubs_unlinked, outcome.bytes_removed, err
+                        )
+                    } else {
+                        err.to_string()
+                    };
+                    results.push(EntryResult {
+                        path: entry.path.clone(),
+                        succeeded: false,
+                        skipped_or_rejected,
+                        bytes_reclaimed_estimate: outcome.bytes_removed,
+                        files_removed: outcome.files_removed,
+                        message,
+                    });
                 } else {
-                    format!("{:?} succeeded", mode)
-                };
-                results.push(EntryResult {
-                    path: entry.path.clone(),
-                    succeeded: true,
-                    skipped_or_rejected: false,
-                    bytes_reclaimed_estimate: entry.expected_reclaimable_bytes,
-                    files_removed,
-                    message: msg,
-                });
+                    succeeded_count += 1;
+                    let msg = if outcome.stubs_unlinked > 0 {
+                        format!(
+                            "FastPurge succeeded (unlinked {} reparse stub(s) safely without following)",
+                            outcome.stubs_unlinked
+                        )
+                    } else {
+                        "FastPurge succeeded".to_string()
+                    };
+                    results.push(EntryResult {
+                        path: entry.path.clone(),
+                        succeeded: true,
+                        skipped_or_rejected: false,
+                        bytes_reclaimed_estimate: entry.expected_reclaimable_bytes,
+                        files_removed: outcome.files_removed,
+                        message: msg,
+                    });
+                }
             }
-            Err(err) => {
-                failed_count += 1;
-                let skipped_or_rejected = matches!(
-                    err,
-                    EngineError::BlockedPath { .. }
-                        | EngineError::LockedOrUnsafe { .. }
-                        | EngineError::ToctouMismatch { .. }
-                        | EngineError::ReparseEscapeRejected { .. }
-                );
-                results.push(EntryResult {
-                    path: entry.path.clone(),
-                    succeeded: false,
-                    skipped_or_rejected,
-                    bytes_reclaimed_estimate: 0,
-                    files_removed: 0,
-                    message: err.to_string(),
-                });
-            }
+            CleanupMode::RecycleBin => match recycle_bin_entry(entry) {
+                Ok((files_removed, stubs_unlinked)) => {
+                    succeeded_count += 1;
+                    let msg = if stubs_unlinked > 0 {
+                        format!(
+                            "RecycleBin succeeded (unlinked {} reparse stub(s) safely without following)",
+                            stubs_unlinked
+                        )
+                    } else {
+                        "RecycleBin succeeded".to_string()
+                    };
+                    results.push(EntryResult {
+                        path: entry.path.clone(),
+                        succeeded: true,
+                        skipped_or_rejected: false,
+                        bytes_reclaimed_estimate: entry.expected_reclaimable_bytes,
+                        files_removed,
+                        message: msg,
+                    });
+                }
+                Err(err) => {
+                    failed_count += 1;
+                    let skipped_or_rejected = matches!(
+                        err,
+                        EngineError::BlockedPath { .. }
+                            | EngineError::LockedOrUnsafe { .. }
+                            | EngineError::ToctouMismatch { .. }
+                            | EngineError::ReparseEscapeRejected { .. }
+                    );
+                    results.push(EntryResult {
+                        path: entry.path.clone(),
+                        succeeded: false,
+                        skipped_or_rejected,
+                        bytes_reclaimed_estimate: 0,
+                        files_removed: 0,
+                        message: err.to_string(),
+                    });
+                }
+            },
         }
     }
 
