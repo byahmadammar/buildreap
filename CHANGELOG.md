@@ -6,18 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-29
+
 ### Added
-- **Shareable path redaction** across `buildreap scan` JSON/CSV/table/HTML output and `buildreap doctor --redact-paths`.
-- **CycloneDX SBOM**, Dependabot updates, and SHA-pinned GitHub Actions in CI.
+- **Aegis Native Desktop GUI (`buildreap-gui`)**: redesigned the desktop dashboard around calm, WCAG AA/AAA verified **Windows 11 Fluent Light** (default) and **Aegis Graphite Dark** (`buildreap gui --dark` or live header toggle) palettes with crisp hairline borders, structured Row Inspector cards (*Why Safe? Verification Proof*, *NTFS Disk Accounting*, *Rebuild Command*, *Pin / Keep*), and live English / العربية (`--arabic`) RTL switching.
+- **Aegis Graphite Terminal UI (`buildreap tui`)**: refined high-contrast Graphite TUI layout with side-by-side verification proof inspector, hardlink-deduplicated NTFS disk accounting breakdown, recovery progress bar, and keyboard-driven filtering.
+- **Zero-JS Strict-CSP HTML Audit Reports (`buildreap scan --html`)**: self-contained HTML report enforcing `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:;` with pure-CSS `Auto | Light | Dark` theme switching (`prefers-color-scheme` + CSS `:checked` controls, zero JavaScript), Biggest Wins physical-reclaim bars, and ecosystem breakdown tables.
+- **End-to-end BiDi Trojan-Source & ANSI/OSC display sanitization (`buildreap_core::sanitize`)**: added `sanitize_for_display`, `sanitize_path_for_display`, and `sanitize_rebuild_command` stripping Unicode BiDi overrides/isolates/marks (`CVE-2021-42574`), 7-bit & 8-bit C1 CSI/OSC sequences (including OSC 52 clipboard hijacks), carriage-return (`\r`) line overwrites, and C0/C1 control characters across GUI, TUI, CLI stdout/stderr, CSV, Markdown receipts, and HTML reports while preserving byte-exact `PathBuf` fidelity for filesystem and TOCTOU checks.
+- **Canonical delete-confirmation paths (`canonical_display_path`)**: dry-run previews, CLI confirmation prompts, and GUI confirmation modals resolve ancestor junctions/symlinks to the real on-disk target path (without traversing a reparse-point leaf) before confirmation.
+- **Shareable path redaction** across `buildreap scan --redact-paths` (HTML, JSON, CSV, and table output) and `buildreap doctor --redact-paths`.
+- **Automated SHA-pinned GitHub Actions Release workflow** (`.github/workflows/release.yml`), **CycloneDX 1.5 SBOM** generation, `SHA256SUMS.txt`, and Dependabot workflow/Cargo dependency updates.
 
 ### Changed
-- Dry-run plan SHA-256 now binds `mode_hint`, so escalating Recycle Bin plans to Fast Purge without re-signing fails closed.
-- Removed unmaintained `humantime` in favor of a checked in-tree duration parser.
+- **Expanded verified rule catalog to 77 rules**: `59` project artifact rules + `12` global package cache rules + `6` local AI model cache rules, with downloaded AI model weights defaulting to `ReviewFirst` and orphaned Ollama `sha256-*` blobs emitted separately.
+- **Tamper-evident plan mode & TTL locking**: dry-run `plan_sha256` binds `schema_version`, `mode_hint`, `created_at_utc` (24h TTL), and sorted entries so escalating a `RecycleBin` plan to `FastPurge` fails closed.
+- **Hardened MCP confinement & Scoop compatibility**: restricted `buildreap mcp` strictly to `recycle_bin` mode with a 24h `older_than` floor, 15m session-issued plan registry, and `<data_dir>/plans/` path confinement compatible with Scoop `current\` / `data\` junctions.
+- **Leaner dependency graph**: replaced unmaintained `humantime` with a checked in-tree duration parser (`parse_age_duration`) and updated `sha2`, `wgpu`, and `windows-sys`.
 
 ### Fixed
-- Keep-list mutations refuse to overwrite a corrupt or unreadable `keep_list.json`.
-- Atomic writes use exclusive temp files, `sync_all`, and cleanup of orphan temps.
-- Execution re-checks active-project locks and post-plan source edits before deletion.
+- **Ollama manifest command-injection hardening (`is_safe_ollama_model_ref`)**: strictly validates `model:tag` identifiers (`[A-Za-z0-9._:/-]`, leading ASCII alphanumeric, no `..`, max 128 bytes) before emitting `ollama pull <model>` rebuild hints, neutralizing crafted manifest paths containing shell metacharacters, flags, or control characters.
+- **Handle-pinned canonical deletion & Recycle Bin pre-flight checks**: `FastPurge` and `RecycleBin` pin target root handles without `FILE_SHARE_DELETE`, resolve and validate the canonical root path against the immutable blocklist and Git-root shield, validate UTF-16 `MAX_PATH` across the full subtree, and verify volume Recycle Bin policy/capacity before unlinking nested reparse stubs.
+- **Deep Active-Project Shield & fail-closed keep-list**: real dirty-Git detection across worktrees, submodules (`gitdir:`), and enclosing monorepo ancestors; execution-time re-verification of locks and post-plan source edits; corrupt `keep_list.json` files fail closed and block cleanup with prominent GUI/TUI warnings; atomic writes use exclusive temp files and `sync_all`.
 
 ## [1.1.0] - 2026-12-24
 
@@ -52,5 +61,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Active-Project Shield & immutable blocklist**: detects Win32 exclusive locks, running toolchains, recent Git/working-tree edits, and user-pinned `keep_list.json` entries (with atomic `MoveFileExW` writes and `.corrupt.bak` recovery); unconditionally blocks drive roots, OS directories, personal folders, `.git`, source files, and lockfiles.
 - **Four user surfaces**: native GPU desktop GUI (`eframe` / `egui` / `wgpu`) with live English and Arabic (العربية) RTL switching, interactive `ratatui` TUI, scriptable `clap` CLI (`scan`, `clean`, `keep`, `doctor`, `gui`, `tui`, `mcp`), and zero-config stdio JSON-RPC 2.0 MCP server.
 
+[Unreleased]: https://github.com/byahmadammar/buildreap/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/byahmadammar/buildreap/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/byahmadammar/buildreap/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/byahmadammar/buildreap/releases/tag/v1.0.0

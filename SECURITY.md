@@ -64,15 +64,15 @@ Before extracting or executing a downloaded portable release:
 
 1. **Verify the Archive Checksum (`.sha256` / `SHA256SUMS.txt`):**
    ```powershell
-   $expected = (Get-Content .\BuildReap-v1.1.0-win-x64-Portable.zip.sha256).Split(' ')[0].Trim().ToLowerInvariant()
-   $actual = (Get-FileHash .\BuildReap-v1.1.0-win-x64-Portable.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+   $expected = (Get-Content .\BuildReap-v1.2.0-win-x64-Portable.zip.sha256).Split(' ')[0].Trim().ToLowerInvariant()
+   $actual = (Get-FileHash .\BuildReap-v1.2.0-win-x64-Portable.zip -Algorithm SHA256).Hash.ToLowerInvariant()
    if ($actual -ne $expected) { throw "SHA-256 mismatch: $actual != $expected" }
    Write-Host "ZIP SHA-256 verified: $actual"
    ```
 2. **Verify Internal Executable & SBOM Parity (`BUILD_MANIFEST.json` & `SBOM.cdx.json`):**
    ```powershell
-   $manifest = Get-Content .\BuildReap-v1.1.0-Portable\BUILD_MANIFEST.json -Raw | ConvertFrom-Json
-   $exeSha = (Get-FileHash .\BuildReap-v1.1.0-Portable\buildreap.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+   $manifest = Get-Content .\BuildReap-v1.2.0-Portable\BUILD_MANIFEST.json -Raw | ConvertFrom-Json
+   $exeSha = (Get-FileHash .\BuildReap-v1.2.0-Portable\buildreap.exe -Algorithm SHA256).Hash.ToLowerInvariant()
    if ($exeSha -ne $manifest.executable_sha256) { throw "Executable SHA-256 mismatch!" }
    ```
 3. **Inspect Dependencies:** Review `SBOM.cdx.json` (CycloneDX 1.5) and `THIRD_PARTY_LICENSES.txt` shipped inside the portable package, or rebuild from audited source with `cargo build --release --locked --offline`.

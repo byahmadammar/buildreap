@@ -28,7 +28,7 @@ body:
     attributes:
       label: BuildReap Version
       description: Output of `buildreap --version` (or the release tag you downloaded).
-      placeholder: "e.g. buildreap 1.1.0"
+      placeholder: "e.g. buildreap 1.2.0"
     validations:
       required: true
 

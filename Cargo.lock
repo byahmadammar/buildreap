@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "buildreap-cli"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "buildreap-core",
  "buildreap-engine",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "buildreap-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "rayon",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "buildreap-engine"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "buildreap-core",
  "chrono",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "buildreap-gui"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "buildreap-core",
  "buildreap-engine",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "buildreap-mcp"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "buildreap-core",
  "buildreap-engine",
