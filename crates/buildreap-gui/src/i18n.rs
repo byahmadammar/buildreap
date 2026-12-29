@@ -24,6 +24,8 @@ impl Language {
 pub struct Strings {
     pub app_subtitle: &'static str,
     pub lang_toggle_label: &'static str,
+    pub theme_light_label: &'static str,
+    pub theme_dark_label: &'static str,
     pub add_root_hint: &'static str,
     pub add_root_btn: &'static str,
     pub rescan_btn: &'static str,
@@ -156,6 +158,8 @@ impl Strings {
 pub static EN: Strings = Strings {
     app_subtitle: "Developer Build & AI Bloat Reclaimer",
     lang_toggle_label: "العربية",
+    theme_light_label: "Light",
+    theme_dark_label: "Dark",
     add_root_hint: "Add scan folder path (e.g. D:\\Projects)...",
     add_root_btn: "Add",
     rescan_btn: "Rescan",
@@ -269,6 +273,8 @@ pub static EN: Strings = Strings {
 pub static AR: Strings = Strings {
     app_subtitle: "منظف مخلفات البناء ونماذج الذكاء الاصطناعي",
     lang_toggle_label: "English",
+    theme_light_label: "فاتح",
+    theme_dark_label: "داكن",
     add_root_hint: "أضف مسار مجلد للفحص (مثال: D:\\Projects)...",
     add_root_btn: "إضافة",
     rescan_btn: "إعادة الفحص",
@@ -391,11 +397,12 @@ pub fn tr(_lang: Language, text: &str) -> String {
 /// each embedded ASCII/digit/path run natively LTR (preventing digit and
 /// technical-token reversal inside mixed Arabic labels).
 pub fn split_visual_bidi_sections(line: &str) -> Vec<String> {
-    if line.is_empty() || !contains_arabic(line) {
-        return vec![line.to_string()];
+    let sanitized = buildreap_core::sanitize_for_display(line);
+    if sanitized.is_empty() || !contains_arabic(&sanitized) {
+        return vec![sanitized];
     }
 
-    let chars: Vec<char> = line.chars().collect();
+    let chars: Vec<char> = sanitized.chars().collect();
     let mut runs: Vec<(RunKind, String)> = Vec::new();
     let mut i = 0usize;
 
@@ -567,7 +574,8 @@ pub fn split_visual_bidi_sections(line: &str) -> Vec<String> {
 /// Builds an [`egui::text::LayoutJob`] that isolates Arabic RTL runs from
 /// embedded ASCII/numeric LTR runs as independent, **unmerged** sections so
 /// `harfrust` shapes Arabic natively RTL without reversing numbers or
-/// technical tokens.
+/// technical tokens, while stripping all BiDi Trojan-Source overrides and
+/// control characters up front.
 ///
 /// NOTE: pushes directly to `job.sections` rather than calling
 /// `LayoutJob::append`, because `epaint 0.38`'s `append` silently merges
@@ -584,7 +592,8 @@ pub fn bidi_layout_job(
         ..Default::default()
     };
     if !contains_arabic(text) {
-        push_unmerged_section(&mut job, text, fmt);
+        let clean = buildreap_core::sanitize_for_display(text);
+        push_unmerged_section(&mut job, &clean, fmt);
         return job;
     }
     let mut first_line = true;
@@ -788,5 +797,21 @@ mod tests {
 
         let rank = split_visual_bidi_sections("العنصر #1 للتنظيف");
         assert!(rank.iter().any(|s| s == "#1"), "got {rank:?}");
+    }
+
+    #[test]
+    fn bidi_layout_job_strips_trojan_source_overrides_and_escapes() {
+        let font = egui::FontId::proportional(12.0);
+        let color = egui::Color32::BLACK;
+
+        let spoof_en = "report\u{202E}fdp.exe\x1b]52;c;evil\x07";
+        let job_en = bidi_layout_job(spoof_en, font.clone(), color);
+        assert_eq!(job_en.text, "reportfdp.exe");
+        assert!(!buildreap_core::contains_bidi_or_control(&job_en.text));
+
+        let spoof_ar = "ملف\u{061C} آمن \u{202E}fdp.exe\u{2066}";
+        let job_ar = bidi_layout_job(spoof_ar, font, color);
+        assert!(!buildreap_core::contains_bidi_or_control(&job_ar.text));
+        assert!(job_ar.text.contains("fdp.exe"));
     }
 }

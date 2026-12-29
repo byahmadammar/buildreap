@@ -3,12 +3,13 @@ use crate::tui;
 use buildreap_core::{
     builtin_rules, default_ai_and_global_cache_roots, default_ai_cache_roots,
     default_global_cache_roots, default_scan_roots, format_bytes, parse_age_duration,
-    query_drive_space, scan, CandidateItem, DriveSpaceInfo, SafetyClass, ScanOptions, ScanReport,
+    query_drive_space, sanitize_for_display, sanitize_path_for_display, sanitize_rebuild_command,
+    scan, CandidateItem, DriveSpaceInfo, SafetyClass, ScanOptions, ScanReport,
 };
 use buildreap_engine::{
-    add_keep_path, build_dry_run_plan, execute_cleanup_plan, load_and_verify_plan_file,
-    load_keep_list, portable_data_dir, remove_keep_path, save_plan_to_file, verify_plan_integrity,
-    CleanupMode, CleanupPlan, CleanupReceipt,
+    add_keep_path, build_dry_run_plan, canonical_display_path, execute_cleanup_plan,
+    load_and_verify_plan_file, load_keep_list, portable_data_dir, remove_keep_path,
+    save_plan_to_file, verify_plan_integrity, CleanupMode, CleanupPlan, CleanupReceipt,
 };
 use buildreap_gui::{run_gui, GuiLaunchOptions};
 use clap::{Args, Parser, Subcommand};
@@ -160,6 +161,9 @@ pub struct GuiArgs {
     /// Launch directly in Arabic RTL UI mode
     #[arg(long)]
     pub arabic: bool,
+    /// Launch directly in Aegis Graphite Dark mode (defaults to Windows 11 Light)
+    #[arg(long)]
+    pub dark: bool,
     /// Run deterministic screenshot tour and save PNGs to directory
     #[arg(long, value_name = "DIR")]
     pub screenshot_tour: Option<PathBuf>,
@@ -195,6 +199,7 @@ pub fn run_cli(cli: Cli) -> Result<(), String> {
         Commands::Gui(args) => run_gui(GuiLaunchOptions {
             initial_roots: args.paths,
             initial_lang_arabic: args.arabic,
+            initial_dark_mode: args.dark,
             screenshot_tour_dir: args.screenshot_tour,
         }),
         Commands::Tui(args) => cmd_tui(args),
@@ -308,15 +313,16 @@ fn print_scan_csv(report: &ScanReport) {
 }
 
 fn csv_escape(field: &str) -> String {
-    let trimmed_start = field.trim_start_matches([' ', '\t']);
+    let clean = sanitize_for_display(field);
+    let trimmed_start = clean.trim_start_matches([' ', '\t']);
     let formula_risk = trimmed_start
         .chars()
         .next()
-        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'));
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '|' | '\t' | '\r'));
     let neutralized = if formula_risk {
-        format!("'{}", field)
+        format!("'{}", clean)
     } else {
-        field.to_string()
+        clean
     };
     if neutralized.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", neutralized.replace('"', "\"\""))
@@ -336,7 +342,7 @@ fn print_scan_table(report: &ScanReport) {
         let roots: Vec<String> = report
             .scanned_roots
             .iter()
-            .map(|p| p.display().to_string())
+            .map(|p| sanitize_path_for_display(p))
             .collect();
         println!("Roots: {}", roots.join(", "));
     }
@@ -363,14 +369,16 @@ fn print_scan_table(report: &ScanReport) {
         } else {
             String::new()
         };
+        let eco_clean = sanitize_for_display(&item.ecosystem);
+        let path_clean = sanitize_path_for_display(&item.path);
         println!(
             "{:<10} {:<14} {:>6} {:>12} {:>12}  {}{}",
             safety,
-            truncate(&item.ecosystem, 14),
+            truncate(&eco_clean, 14),
             age,
             format_bytes(item.physical_bytes),
             format_bytes(item.reclaimable_bytes),
-            item.path.display(),
+            path_clean,
             dedup
         );
     }
@@ -388,7 +396,7 @@ fn print_scan_table(report: &ScanReport) {
     }
 
     for warn in &report.warnings {
-        eprintln!("warning: {}", warn);
+        eprintln!("warning: {}", sanitize_for_display(warn));
     }
 }
 
@@ -409,13 +417,15 @@ fn format_biggest_wins(report: &ScanReport, limit: usize) -> Vec<String> {
         .take(limit)
         .enumerate()
         .map(|(idx, item)| {
+            let eco_clean = sanitize_for_display(&item.ecosystem);
+            let path_clean = sanitize_path_for_display(&item.path);
             format!(
                 "  #{:<2} [{:<6}] {:>12}  {:<14}  {}",
                 idx + 1,
                 safety_label(item.safety),
                 format_bytes(item.reclaimable_bytes),
-                truncate(&item.ecosystem, 14),
-                item.path.display(),
+                truncate(&eco_clean, 14),
+                path_clean,
             )
         })
         .collect()
@@ -539,7 +549,12 @@ fn execute_with_output(
     data_dir: &Path,
 ) -> Result<CleanupReceipt, String> {
     let progress = |idx: usize, total: usize, path: &Path| {
-        eprintln!("[{}/{}] Processing {}", idx, total, path.display());
+        eprintln!(
+            "[{}/{}] Processing {}",
+            idx,
+            total,
+            sanitize_path_for_display(path)
+        );
     };
     execute_cleanup_plan(
         plan,
@@ -548,7 +563,12 @@ fn execute_with_output(
         Some(data_dir),
         Some(&progress),
     )
-    .map_err(|e| format!("cleanup execution failed: {}", e))
+    .map_err(|e| {
+        format!(
+            "cleanup execution failed: {}",
+            sanitize_for_display(&e.to_string())
+        )
+    })
 }
 
 fn print_plan_summary(plan: &CleanupPlan, mode: CleanupMode) {
@@ -559,16 +579,21 @@ fn print_plan_summary(plan: &CleanupPlan, mode: CleanupMode) {
         "  Expected:      {}",
         format_bytes(plan.total_expected_reclaimable_bytes)
     );
-    println!("  Plan SHA-256:  {}", plan.plan_sha256);
+    println!(
+        "  Plan SHA-256:  {}",
+        sanitize_for_display(&plan.plan_sha256)
+    );
     if !plan.entries.is_empty() {
         println!("{}", "-".repeat(96));
         for entry in &plan.entries {
+            let canon_disp = canonical_display_path(&entry.path);
+            let rebuild_disp = sanitize_rebuild_command(&entry.rebuild_command);
             println!(
                 "  [{:<9}] {:>11}  {}  (rebuild: {})",
                 safety_label(entry.safety),
                 format_bytes(entry.expected_reclaimable_bytes),
-                entry.path.display(),
-                entry.rebuild_command
+                canon_disp,
+                rebuild_disp
             );
         }
         println!("{}", "-".repeat(96));
@@ -577,9 +602,15 @@ fn print_plan_summary(plan: &CleanupPlan, mode: CleanupMode) {
 
 fn print_receipt_summary(receipt: &CleanupReceipt) {
     println!("Cleanup Receipt");
-    println!("  Receipt ID:    {}", receipt.receipt_id);
+    println!(
+        "  Receipt ID:    {}",
+        sanitize_for_display(&receipt.receipt_id)
+    );
     println!("  Mode:          {}", mode_label(receipt.mode));
-    println!("  Plan SHA-256:  {}", receipt.plan_sha256);
+    println!(
+        "  Plan SHA-256:  {}",
+        sanitize_for_display(&receipt.plan_sha256)
+    );
     println!(
         "  Result:        {} succeeded, {} failed",
         receipt.succeeded_count, receipt.failed_count
@@ -594,10 +625,10 @@ fn print_receipt_summary(receipt: &CleanupReceipt) {
     );
     println!("  Duration:      {} ms", receipt.duration_ms);
     if let Some(ref p) = receipt.json_receipt_path {
-        println!("  JSON receipt:  {}", p.display());
+        println!("  JSON receipt:  {}", sanitize_path_for_display(p));
     }
     if let Some(ref p) = receipt.markdown_receipt_path {
-        println!("  MD receipt:    {}", p.display());
+        println!("  MD receipt:    {}", sanitize_path_for_display(p));
     }
     if let Some(tip) = format_recycle_bin_restore_tip(receipt) {
         println!("\n{}", tip);
@@ -612,8 +643,8 @@ fn format_recycle_bin_restore_tip(receipt: &CleanupReceipt) -> Option<String> {
         .markdown_receipt_path
         .as_ref()
         .or(receipt.json_receipt_path.as_ref())
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| receipt.receipt_id.clone());
+        .map(|p| sanitize_path_for_display(p))
+        .unwrap_or_else(|| sanitize_for_display(&receipt.receipt_id));
     Some(format!(
         "Recycle Bin Restore Tip: {} item(s) were moved to the Windows Recycle Bin and can be restored from Explorer.\n  See docs/RECYCLE_BIN_RESTORE.md for step-by-step recovery | Receipt: {}",
         receipt.succeeded_count, receipt_ref
@@ -624,27 +655,39 @@ fn cmd_keep(args: KeepArgs) -> Result<(), String> {
     let data_dir = portable_data_dir();
     match args.action {
         KeepAction::Add { path, note } => {
-            let list = add_keep_path(&path, note, Some(&data_dir))
-                .map_err(|e| format!("failed to pin '{}': {}", path.display(), e))?;
+            let safe_path = sanitize_path_for_display(&path);
+            let list = add_keep_path(&path, note, Some(&data_dir)).map_err(|e| {
+                format!(
+                    "failed to pin '{}': {}",
+                    safe_path,
+                    sanitize_for_display(&e.to_string())
+                )
+            })?;
             println!(
                 "Pinned '{}' (keep_list.json now has {} entries).",
-                path.display(),
+                safe_path,
                 list.entries.len()
             );
             if let Some(w) = list.warning {
-                eprintln!("warning: {}", w);
+                eprintln!("warning: {}", sanitize_for_display(&w));
             }
         }
         KeepAction::Remove { path } => {
-            let list = remove_keep_path(&path, Some(&data_dir))
-                .map_err(|e| format!("failed to unpin '{}': {}", path.display(), e))?;
+            let safe_path = sanitize_path_for_display(&path);
+            let list = remove_keep_path(&path, Some(&data_dir)).map_err(|e| {
+                format!(
+                    "failed to unpin '{}': {}",
+                    safe_path,
+                    sanitize_for_display(&e.to_string())
+                )
+            })?;
             println!(
                 "Removed '{}' (keep_list.json now has {} entries).",
-                path.display(),
+                safe_path,
                 list.entries.len()
             );
             if let Some(w) = list.warning {
-                eprintln!("warning: {}", w);
+                eprintln!("warning: {}", sanitize_for_display(&w));
             }
         }
         KeepAction::List { json } => {
@@ -657,21 +700,21 @@ fn cmd_keep(args: KeepArgs) -> Result<(), String> {
                 println!(
                     "Keep-List ({} entries, data dir: {})",
                     list.entries.len(),
-                    data_dir.display()
+                    sanitize_path_for_display(&data_dir)
                 );
                 if let Some(w) = list.warning {
-                    eprintln!("warning: {}", w);
+                    eprintln!("warning: {}", sanitize_for_display(&w));
                 }
                 for entry in &list.entries {
                     let note = entry
                         .note
                         .as_deref()
-                        .map(|n| format!(" — {}", n))
+                        .map(|n| format!(" — {}", sanitize_for_display(n)))
                         .unwrap_or_default();
                     println!(
                         "  {} (added {}){}",
-                        entry.path.display(),
-                        entry.added_at_utc,
+                        sanitize_path_for_display(&entry.path),
+                        sanitize_for_display(&entry.added_at_utc),
                         note
                     );
                 }
@@ -780,7 +823,7 @@ fn cmd_doctor(args: DoctorArgs) -> Result<(), String> {
     println!("  Platform:          {}/{}", report.os, report.arch);
     println!(
         "  Portable data/:    {}",
-        report.portable_data_dir.display()
+        sanitize_path_for_display(&report.portable_data_dir)
     );
     println!(
         "  keep_list.json:    {} pinned entries{}",
@@ -788,7 +831,7 @@ fn cmd_doctor(args: DoctorArgs) -> Result<(), String> {
         report
             .keep_list_warning
             .as_deref()
-            .map(|w| format!(" [WARNING: {}]", w))
+            .map(|w| format!(" [WARNING: {}]", sanitize_for_display(w)))
             .unwrap_or_default()
     );
     println!("  Builtin rules:     {}", report.builtin_rule_count);
@@ -800,7 +843,7 @@ fn cmd_doctor(args: DoctorArgs) -> Result<(), String> {
         for d in &report.drives {
             println!(
                 "  {}  free {} / total {}",
-                d.root.display(),
+                sanitize_path_for_display(&d.root),
                 format_bytes(d.free_bytes),
                 format_bytes(d.total_bytes)
             );
@@ -812,7 +855,7 @@ fn cmd_doctor(args: DoctorArgs) -> Result<(), String> {
         println!("  (none detected)");
     } else {
         for r in &report.default_scan_roots {
-            println!("  {}", r.display());
+            println!("  {}", sanitize_path_for_display(r));
         }
     }
 
@@ -822,12 +865,12 @@ fn cmd_doctor(args: DoctorArgs) -> Result<(), String> {
     } else {
         for c in &report.ai_and_global_cache_roots {
             let tag = if c.exists { "found" } else { "absent" };
-            println!("  [{:<6}] {}", tag, c.path.display());
+            println!("  [{:<6}] {}", tag, sanitize_path_for_display(&c.path));
         }
     }
 
     println!("\nMCP 1-Line Setup Snippet:");
-    println!("  {}", report.mcp_setup_snippet);
+    println!("  {}", sanitize_for_display(&report.mcp_setup_snippet));
     Ok(())
 }
 

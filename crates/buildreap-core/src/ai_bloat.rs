@@ -1096,15 +1096,19 @@ fn build_ollama_store_items(
     // 2. Emit referenced Ollama models store strictly as ReviewFirst (never auto-SafeStale!),
     //    subtracting separately-emitted orphan blob bytes so ScanReport totals never double-count.
     if !model_names.is_empty() || orphan_blobs.is_empty() {
-        let label = if model_names.is_empty() {
+        let safe_display_names: Vec<String> = model_names
+            .iter()
+            .map(|m| crate::sanitize::sanitize_for_display(m))
+            .collect();
+        let label = if safe_display_names.is_empty() {
             "Ollama Models (empty store)".to_string()
-        } else if model_names.len() <= 3 {
-            format!("Ollama Models ({})", model_names.join(", "))
+        } else if safe_display_names.len() <= 3 {
+            format!("Ollama Models ({})", safe_display_names.join(", "))
         } else {
             format!(
                 "Ollama Models ({}, +{} more)",
-                model_names[..2].join(", "),
-                model_names.len() - 2
+                safe_display_names[..2].join(", "),
+                safe_display_names.len() - 2
             )
         };
 
@@ -1126,10 +1130,12 @@ fn build_ollama_store_items(
         }
         proof.push(')');
 
-        let rebuild = if let Some(first) = model_names.first() {
-            format!("ollama pull {}", first)
-        } else {
-            "ollama pull <model>".to_string()
+        let rebuild = match model_names
+            .iter()
+            .find(|name| is_safe_ollama_model_ref(name))
+        {
+            Some(first) => format!("ollama pull {}", first),
+            None => "ollama pull <model>".to_string(),
         };
 
         if let Some(mut store_item) = build_cache_item(
@@ -1231,6 +1237,19 @@ fn collect_ollama_manifests(
 
 fn digest_to_blob_name(digest: &str) -> String {
     digest.replace(':', "-").to_ascii_lowercase()
+}
+
+/// Validates that an Ollama `model:tag` reference contains strictly safe identifier
+/// characters (`[A-Za-z0-9._:/-]`), starts with an alphanumeric character, contains
+/// no `..`, and never embeds shell metacharacters, whitespace, quotes, or BiDi/control chars.
+fn is_safe_ollama_model_ref(model_ref: &str) -> bool {
+    !model_ref.is_empty()
+        && model_ref.len() <= 128
+        && model_ref.as_bytes()[0].is_ascii_alphanumeric()
+        && !model_ref.contains("..")
+        && model_ref
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
 }
 
 /// Live execution-time re-verification for plan entries whose `project_root` is `None`.

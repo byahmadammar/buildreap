@@ -1,9 +1,11 @@
 use buildreap_core::{
-    format_bytes, query_drive_space, scan, ArtifactCategory, CandidateItem, DriveSpaceInfo,
-    SafetyClass, ScanOptions, ScanReport,
+    format_bytes, query_drive_space, sanitize_for_display, sanitize_path_for_display,
+    sanitize_rebuild_command, scan, shorten_path_safe, truncate_chars_safe, ArtifactCategory,
+    CandidateItem, DriveSpaceInfo, SafetyClass, ScanOptions, ScanReport,
 };
 use buildreap_engine::{
-    build_dry_run_plan, execute_cleanup_plan, load_keep_list, CleanupMode, CleanupPlan,
+    build_dry_run_plan, canonical_display_path, execute_cleanup_plan, load_keep_list, CleanupMode,
+    CleanupPlan,
 };
 use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -22,22 +24,26 @@ use ratatui::widgets::{
 use ratatui::{Frame, Terminal};
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-// Dark slate / emerald cybersecurity palette
-const BG_CANVAS: Color = Color::Rgb(11, 15, 23);
-const BG_CARD: Color = Color::Rgb(17, 24, 39);
-const BG_SELECTED: Color = Color::Rgb(22, 32, 50);
-const BORDER_SUBTLE: Color = Color::Rgb(31, 45, 66);
-const ACCENT_EMERALD: Color = Color::Rgb(16, 185, 129);
-const ACCENT_EMERALD_BRIGHT: Color = Color::Rgb(52, 211, 153);
-const ACCENT_AMBER: Color = Color::Rgb(245, 158, 11);
-const ACCENT_CRIMSON: Color = Color::Rgb(239, 68, 68);
-const ACCENT_INDIGO: Color = Color::Rgb(99, 102, 241);
-const TEXT_PRIMARY: Color = Color::Rgb(241, 245, 249);
-const TEXT_MUTED: Color = Color::Rgb(148, 163, 184);
+// Aegis Native Graphite Dark TUI palette (neutral graphite, calm hairlines, cobalt accent)
+const BG_CANVAS: Color = Color::Rgb(0x11, 0x13, 0x18); // #111318
+const BG_SURFACE: Color = Color::Rgb(0x18, 0x1B, 0x22); // #181B22
+const BG_ELEVATED: Color = Color::Rgb(0x20, 0x24, 0x2E); // #20242E
+const BG_SELECTED: Color = Color::Rgb(0x1C, 0x26, 0x36); // #1C2636
+const BORDER_HAIRLINE: Color = Color::Rgb(0x2A, 0x30, 0x3C); // #2A303C
+const ACCENT_COBALT: Color = Color::Rgb(0x3B, 0x82, 0xF6); // #3B82F6
+const SEMANTIC_SAFE: Color = Color::Rgb(0x34, 0xD3, 0x99); // #34D399
+const SEMANTIC_WARN: Color = Color::Rgb(0xFB, 0xBF, 0x24); // #FBBF24
+const SEMANTIC_DANGER: Color = Color::Rgb(0xF8, 0x71, 0x71); // #F87171
+const TEXT_PRIMARY: Color = Color::Rgb(0xF1, 0xF5, 0xF9); // #F1F5F9
+const TEXT_SECONDARY: Color = Color::Rgb(0x94, 0xA3, 0xB8); // #94A3B8
+const TEXT_MUTED: Color = Color::Rgb(0x7E, 0x8D, 0xA1); // #7E8DA1
+
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiTab {
@@ -93,7 +99,7 @@ pub struct TuiState {
 impl TuiState {
     pub fn new(scan_opts: ScanOptions, data_dir: PathBuf) -> Self {
         let keep_list = load_keep_list(Some(&data_dir));
-        let keep_list_warning = keep_list.warning;
+        let keep_list_warning = keep_list.warning.map(|w| sanitize_for_display(&w));
         let report = scan(&scan_opts);
         let drive_info = report
             .scanned_roots
@@ -140,7 +146,9 @@ impl TuiState {
     }
 
     pub fn visible_indices(&self) -> Vec<usize> {
-        let query = self.search_query.trim().to_ascii_lowercase();
+        let query = sanitize_for_display(&self.search_query)
+            .trim()
+            .to_ascii_lowercase();
         self.report
             .items
             .iter()
@@ -182,14 +190,18 @@ impl TuiState {
                     return true;
                 }
 
-                item.label.to_ascii_lowercase().contains(&query)
-                    || item.ecosystem.to_ascii_lowercase().contains(&query)
-                    || item
-                        .path
-                        .to_string_lossy()
+                sanitize_for_display(&item.label)
+                    .to_ascii_lowercase()
+                    .contains(&query)
+                    || sanitize_for_display(&item.ecosystem)
                         .to_ascii_lowercase()
                         .contains(&query)
-                    || item.rule_id.to_ascii_lowercase().contains(&query)
+                    || sanitize_path_for_display(&item.path)
+                        .to_ascii_lowercase()
+                        .contains(&query)
+                    || sanitize_for_display(&item.rule_id)
+                        .to_ascii_lowercase()
+                        .contains(&query)
             })
             .map(|(idx, _)| idx)
             .collect()
@@ -245,30 +257,31 @@ impl TuiState {
             return;
         };
         let item = &self.report.items[idx];
+        let clean_label = sanitize_for_display(&item.label);
         match item.safety {
             SafetyClass::LockedActive => {
                 self.status_toast = format!(
                     "Refused: '{}' is LOCKED by active project/process shield.",
-                    item.label
+                    clean_label
                 );
             }
             SafetyClass::PinnedKeep => {
                 self.status_toast =
-                    format!("Refused: '{}' is PINNED in keep_list.json.", item.label);
+                    format!("Refused: '{}' is PINNED in keep_list.json.", clean_label);
             }
             _ => {
                 if item.is_reparse_root {
                     self.status_toast = format!(
                         "Refused: '{}' is a reparse point (junction/symlink).",
-                        item.label
+                        clean_label
                     );
                 } else if self.selected_ids.remove(&item.id) {
-                    self.status_toast = format!("Unselected '{}'.", item.label);
+                    self.status_toast = format!("Unselected '{}'.", clean_label);
                 } else {
                     self.selected_ids.insert(item.id.clone());
                     self.status_toast = format!(
                         "Selected '{}' ({}).",
-                        item.label,
+                        clean_label,
                         format_bytes(item.reclaimable_bytes)
                     );
                 }
@@ -285,6 +298,17 @@ impl TuiState {
         let current = self.list_state.selected().unwrap_or(0) as isize;
         let next = (current + delta).clamp(0, (len as isize) - 1) as usize;
         self.list_state.select(Some(next));
+    }
+
+    pub fn select_edge(&mut self, first: bool) {
+        let len = self.visible_indices().len();
+        if len == 0 {
+            self.list_state.select(None);
+        } else if first {
+            self.list_state.select(Some(0));
+        } else {
+            self.list_state.select(Some(len - 1));
+        }
     }
 
     pub fn switch_tab(&mut self, tab: TuiTab) {
@@ -306,7 +330,7 @@ impl TuiState {
         if let Some(ref warn) = self.keep_list_warning {
             return Err(format!(
                 "Refusing cleanup while keep_list.json is unreadable or corrupt: {}",
-                warn
+                sanitize_for_display(warn)
             ));
         }
         let chosen: Vec<CandidateItem> = self
@@ -325,12 +349,12 @@ impl TuiState {
             .iter()
             .any(|item| item.safety == SafetyClass::ReviewFirst);
         build_dry_run_plan(&chosen, self.mode, allow_review)
-            .map_err(|e| format!("Plan error: {}", e))
+            .map_err(|e| format!("Plan error: {}", sanitize_for_display(&e.to_string())))
     }
 
     pub fn rescan(&mut self) {
         let keep_list = load_keep_list(Some(&self.data_dir));
-        self.keep_list_warning = keep_list.warning;
+        self.keep_list_warning = keep_list.warning.map(|w| sanitize_for_display(&w));
         self.scan_opts.pinned_keep_paths = keep_list.entries.into_iter().map(|e| e.path).collect();
         self.report = scan(&self.scan_opts);
         let selectable_ids: HashSet<String> = self
@@ -383,13 +407,44 @@ impl TuiState {
     }
 }
 
-struct TerminalGuard;
-
-impl Drop for TerminalGuard {
-    fn drop(&mut self) {
+/// Idempotently restores raw mode, alternate screen, and cursor visibility.
+fn restore_terminal_state() {
+    if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
         let _ = execute!(stdout, LeaveAlternateScreen, Show);
+        let _ = stdout.flush();
+    }
+}
+
+/// RAII + panic-hook terminal guard ensuring raw mode and alternate screen are
+/// restored on normal return, `?` error exit, unwind panic, AND `[profile.release]`
+/// `panic = "abort"` (where panic hooks still execute before process abort).
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Result<(Self, Stdout), String> {
+        enable_raw_mode()
+            .map_err(|e| format!("cannot start interactive TUI (raw mode unavailable): {}", e))?;
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic_info| {
+            restore_terminal_state();
+            prev_hook(panic_info);
+        }));
+
+        let guard = Self;
+        let mut stdout: Stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)
+            .map_err(|e| format!("failed to enter alternate screen: {}", e))?;
+        Ok((guard, stdout))
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal_state();
     }
 }
 
@@ -434,13 +489,7 @@ pub fn run_tui(
         return Ok(());
     }
 
-    enable_raw_mode()
-        .map_err(|e| format!("cannot start interactive TUI (raw mode unavailable): {}", e))?;
-    let _guard = TerminalGuard;
-
-    let mut stdout: Stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)
-        .map_err(|e| format!("failed to enter alternate screen: {}", e))?;
+    let (_guard, stdout) = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal =
         Terminal::new(backend).map_err(|e| format!("failed to create terminal: {}", e))?;
@@ -511,7 +560,10 @@ fn handle_key_event(state: &mut TuiState, key: KeyEvent) {
                             state.rescan();
                         }
                         Err(e) => {
-                            state.status_toast = format!("Cleanup rejected/failed: {}", e);
+                            state.status_toast = format!(
+                                "Cleanup rejected/failed: {}",
+                                sanitize_for_display(&e.to_string())
+                            );
                         }
                     }
                 }
@@ -526,7 +578,7 @@ fn handle_key_event(state: &mut TuiState, key: KeyEvent) {
         return;
     }
 
-    // Live search input bar mode.
+    // Live search input bar mode (rejects BiDi Trojan-Source and control characters).
     if state.search_active {
         match key.code {
             KeyCode::Esc => {
@@ -542,7 +594,7 @@ fn handle_key_event(state: &mut TuiState, key: KeyEvent) {
                 state.search_query.pop();
                 state.select_first_if_needed();
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c) if !c.is_control() && !buildreap_core::is_bidi_control(c) => {
                 state.search_query.push(c);
                 state.select_first_if_needed();
             }
@@ -561,6 +613,10 @@ fn handle_key_event(state: &mut TuiState, key: KeyEvent) {
         KeyCode::Char('4') => state.switch_tab(TuiTab::Shielded),
         KeyCode::Up | KeyCode::Char('k') => state.move_selection(-1),
         KeyCode::Down | KeyCode::Char('j') => state.move_selection(1),
+        KeyCode::PageUp => state.move_selection(-10),
+        KeyCode::PageDown => state.move_selection(10),
+        KeyCode::Home | KeyCode::Char('g') => state.select_edge(true),
+        KeyCode::End | KeyCode::Char('G') => state.select_edge(false),
         KeyCode::Char(' ') => state.toggle_current_selection(),
         KeyCode::Char('a') => state.select_all_safe_in_view(),
         KeyCode::Char('c') => state.clear_selection(),
@@ -591,7 +647,6 @@ fn handle_key_event(state: &mut TuiState, key: KeyEvent) {
 
 pub fn render_tui_frame(f: &mut Frame, state: &mut TuiState) {
     let area = f.area();
-    // Base canvas fill
     f.render_widget(Block::default().style(Style::default().bg(BG_CANVAS)), area);
 
     let root_chunks = Layout::default()
@@ -629,28 +684,33 @@ fn render_header(f: &mut Frame, state: &TuiState, area: Rect) {
         .constraints([
             Constraint::Length(24), // Brand
             Constraint::Min(20),    // Drive / recovery gauge
-            Constraint::Length(18), // Mode pill
+            Constraint::Length(18), // Mode indicator
         ])
         .split(area);
 
     let brand = Paragraph::new(Line::from(vec![
         Span::styled(
-            " ◆ BUILDREAP ",
+            " ▪ ",
             Style::default()
-                .fg(BG_CANVAS)
-                .bg(ACCENT_EMERALD)
+                .fg(ACCENT_COBALT)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" v{} ", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(TEXT_MUTED),
+            "BUILDREAP",
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" v{}", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(TEXT_SECONDARY),
         ),
     ]))
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(BORDER_SUBTLE))
-            .style(Style::default().bg(BG_CARD)),
+            .border_style(Style::default().fg(BORDER_HAIRLINE))
+            .style(Style::default().bg(BG_SURFACE)),
     );
     f.render_widget(brand, chunks[0]);
 
@@ -661,7 +721,7 @@ fn render_header(f: &mut Frame, state: &TuiState, area: Rect) {
         let r = (projected_free as f64 / total as f64).clamp(0.0, 1.0);
         let lbl = format!(
             "{} free {} → {} (+{} selected)",
-            drv.root.display(),
+            sanitize_path_for_display(&drv.root),
             format_bytes(drv.free_bytes),
             format_bytes(projected_free),
             format_bytes(selected_bytes)
@@ -682,14 +742,10 @@ fn render_header(f: &mut Frame, state: &TuiState, area: Rect) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(BORDER_SUBTLE))
-                .style(Style::default().bg(BG_CARD)),
+                .border_style(Style::default().fg(BORDER_HAIRLINE))
+                .style(Style::default().bg(BG_SURFACE)),
         )
-        .gauge_style(
-            Style::default()
-                .fg(ACCENT_EMERALD)
-                .bg(Color::Rgb(24, 34, 52)),
-        )
+        .gauge_style(Style::default().fg(ACCENT_COBALT).bg(BG_ELEVATED))
         .ratio(ratio)
         .label(Span::styled(
             label,
@@ -699,19 +755,24 @@ fn render_header(f: &mut Frame, state: &TuiState, area: Rect) {
         ));
     f.render_widget(gauge, chunks[1]);
 
-    let mode_color = match state.mode {
-        CleanupMode::RecycleBin => ACCENT_EMERALD_BRIGHT,
-        CleanupMode::FastPurge => ACCENT_AMBER,
+    let mode_dot_color = match state.mode {
+        CleanupMode::RecycleBin => ACCENT_COBALT,
+        CleanupMode::FastPurge => SEMANTIC_WARN,
     };
-    let mode_widget = Paragraph::new(Line::from(Span::styled(
-        format!(" ● {} ", mode_label(state.mode)),
-        Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
-    )))
+    let mode_widget = Paragraph::new(Line::from(vec![
+        Span::styled(" ● ", Style::default().fg(mode_dot_color)),
+        Span::styled(
+            mode_label(state.mode),
+            Style::default()
+                .fg(TEXT_PRIMARY)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]))
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(mode_color))
-            .style(Style::default().bg(BG_CARD)),
+            .border_style(Style::default().fg(BORDER_HAIRLINE))
+            .style(Style::default().bg(BG_SURFACE)),
     );
     f.render_widget(mode_widget, chunks[2]);
 }
@@ -742,35 +803,37 @@ fn render_tabs_and_search(f: &mut Frame, state: &TuiState, area: Rect) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(BORDER_SUBTLE))
-                .style(Style::default().bg(BG_CARD)),
+                .border_style(Style::default().fg(BORDER_HAIRLINE))
+                .style(Style::default().bg(BG_SURFACE)),
         )
-        .style(Style::default().fg(TEXT_MUTED))
+        .style(Style::default().fg(TEXT_SECONDARY))
         .highlight_style(
             Style::default()
-                .fg(ACCENT_EMERALD_BRIGHT)
+                .fg(TEXT_PRIMARY)
+                .bg(BG_ELEVATED)
                 .add_modifier(Modifier::BOLD),
         )
-        .divider(Span::styled(divider, Style::default().fg(BORDER_SUBTLE)));
+        .divider(Span::styled(divider, Style::default().fg(BORDER_HAIRLINE)));
     f.render_widget(tabs, chunks[0]);
 
     let search_border = if state.search_active {
-        ACCENT_EMERALD
+        ACCENT_COBALT
     } else {
-        BORDER_SUBTLE
+        BORDER_HAIRLINE
     };
+    let clean_query = sanitize_for_display(&state.search_query);
     let search_text = if state.search_active {
-        format!("/ {}█", state.search_query)
-    } else if state.search_query.is_empty() {
+        format!("/ {}█", clean_query)
+    } else if clean_query.is_empty() {
         if wide {
             "/ press '/' to filter".to_string()
         } else {
             "/ filter ('/')".to_string()
         }
     } else {
-        format!("filter: {}", state.search_query)
+        format!("filter: {}", clean_query)
     };
-    let search_color = if state.search_active || !state.search_query.is_empty() {
+    let search_color = if state.search_active || !clean_query.is_empty() {
         TEXT_PRIMARY
     } else {
         TEXT_MUTED
@@ -781,17 +844,18 @@ fn render_tabs_and_search(f: &mut Frame, state: &TuiState, area: Rect) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(search_border))
-                .style(Style::default().bg(BG_CARD)),
+                .style(Style::default().bg(BG_SURFACE)),
         );
     f.render_widget(search, chunks[1]);
 }
 
 fn render_item_list(f: &mut Frame, state: &mut TuiState, area: Rect) {
     let visible = state.visible_indices();
+    let selected_bytes = state.selected_reclaimable_bytes();
     let items: Vec<ListItem> = if visible.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
             "  (no items match this tab/filter)",
-            Style::default().fg(TEXT_MUTED),
+            Style::default().fg(TEXT_SECONDARY),
         )))]
     } else {
         visible
@@ -799,38 +863,42 @@ fn render_item_list(f: &mut Frame, state: &mut TuiState, area: Rect) {
             .map(|&idx| {
                 let item = &state.report.items[idx];
                 let checked = state.selected_ids.contains(&item.id);
-                let (badge, badge_color) = match item.safety {
-                    SafetyClass::SafeStale => ("SAFE  ", ACCENT_EMERALD),
-                    SafetyClass::ReviewFirst => ("REVIEW", ACCENT_AMBER),
-                    SafetyClass::PinnedKeep => ("PINNED", ACCENT_INDIGO),
-                    SafetyClass::LockedActive => ("LOCKED", ACCENT_CRIMSON),
+                let (badge, dot_color) = match item.safety {
+                    SafetyClass::SafeStale => ("SAFE  ", SEMANTIC_SAFE),
+                    SafetyClass::ReviewFirst => ("REVIEW", SEMANTIC_WARN),
+                    SafetyClass::PinnedKeep => ("PINNED", ACCENT_COBALT),
+                    SafetyClass::LockedActive => ("LOCKED", SEMANTIC_DANGER),
                 };
-                let mark = match item.safety {
-                    SafetyClass::LockedActive | SafetyClass::PinnedKeep => "🔒",
-                    _ if checked => "[x]",
-                    _ => "[ ]",
-                };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!("{} ", mark), Style::default().fg(badge_color)),
-                    Span::styled(
-                        format!("{} ", badge),
+                let (mark, mark_style) = match item.safety {
+                    SafetyClass::LockedActive | SafetyClass::PinnedKeep => {
+                        (" · ", Style::default().fg(dot_color))
+                    }
+                    _ if item.is_reparse_root => (" · ", Style::default().fg(SEMANTIC_WARN)),
+                    _ if checked => (
+                        "[x]",
                         Style::default()
-                            .fg(badge_color)
+                            .fg(ACCENT_COBALT)
                             .add_modifier(Modifier::BOLD),
                     ),
+                    _ => ("[ ]", Style::default().fg(TEXT_MUTED)),
+                };
+                let eco_col = format!("{:<12}", truncate_chars_safe(&item.ecosystem, 12));
+                let clean_label = sanitize_for_display(&item.label);
+
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{mark} "), mark_style),
+                    Span::styled("● ", Style::default().fg(dot_color)),
+                    Span::styled(format!("{badge} "), Style::default().fg(dot_color)),
                     Span::styled(
                         format!("{:>10} ", format_bytes(item.reclaimable_bytes)),
                         Style::default().fg(TEXT_PRIMARY),
                     ),
                     Span::styled(
                         format!("{:>4}d ", item.age_days),
-                        Style::default().fg(TEXT_MUTED),
+                        Style::default().fg(TEXT_SECONDARY),
                     ),
-                    Span::styled(
-                        format!("[{}] ", item.ecosystem),
-                        Style::default().fg(ACCENT_EMERALD_BRIGHT),
-                    ),
-                    Span::styled(item.label.clone(), Style::default().fg(TEXT_PRIMARY)),
+                    Span::styled(format!("{eco_col} "), Style::default().fg(TEXT_SECONDARY)),
+                    Span::styled(clean_label, Style::default().fg(TEXT_PRIMARY)),
                 ]))
             })
             .collect()
@@ -841,17 +909,18 @@ fn render_item_list(f: &mut Frame, state: &mut TuiState, area: Rect) {
             Block::default()
                 .title(Span::styled(
                     format!(
-                        " Artifacts ({} shown, {} selected) ",
+                        " Artifacts ({} shown · {} selected · {}) ",
                         visible.len(),
-                        state.selected_ids.len()
+                        state.selected_ids.len(),
+                        format_bytes(selected_bytes)
                     ),
                     Style::default()
                         .fg(TEXT_PRIMARY)
                         .add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(BORDER_SUBTLE))
-                .style(Style::default().bg(BG_CARD)),
+                .border_style(Style::default().fg(BORDER_HAIRLINE))
+                .style(Style::default().bg(BG_SURFACE)),
         )
         .highlight_style(
             Style::default()
@@ -872,29 +941,30 @@ fn render_inspector(f: &mut Frame, state: &TuiState, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(BORDER_SUBTLE))
-        .style(Style::default().bg(BG_CARD));
+        .border_style(Style::default().fg(BORDER_HAIRLINE))
+        .style(Style::default().bg(BG_SURFACE));
 
     let lines = if let Some(item) = state.selected_candidate() {
         let safety_color = match item.safety {
-            SafetyClass::SafeStale => ACCENT_EMERALD,
-            SafetyClass::ReviewFirst => ACCENT_AMBER,
-            SafetyClass::PinnedKeep => ACCENT_INDIGO,
-            SafetyClass::LockedActive => ACCENT_CRIMSON,
+            SafetyClass::SafeStale => SEMANTIC_SAFE,
+            SafetyClass::ReviewFirst => SEMANTIC_WARN,
+            SafetyClass::PinnedKeep => ACCENT_COBALT,
+            SafetyClass::LockedActive => SEMANTIC_DANGER,
         };
 
         let mut out = vec![
             Line::from(vec![
-                Span::styled("Label:    ", Style::default().fg(TEXT_MUTED)),
+                Span::styled("Label:    ", Style::default().fg(TEXT_SECONDARY)),
                 Span::styled(
-                    &item.label,
+                    sanitize_for_display(&item.label),
                     Style::default()
                         .fg(TEXT_PRIMARY)
                         .add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::from(vec![
-                Span::styled("Safety:   ", Style::default().fg(TEXT_MUTED)),
+                Span::styled("Safety:   ", Style::default().fg(TEXT_SECONDARY)),
+                Span::styled("● ", Style::default().fg(safety_color)),
                 Span::styled(
                     format!("{:?}", item.safety),
                     Style::default()
@@ -903,57 +973,66 @@ fn render_inspector(f: &mut Frame, state: &TuiState, area: Rect) {
                 ),
             ]),
             Line::from(vec![
-                Span::styled("Reason:   ", Style::default().fg(TEXT_MUTED)),
-                Span::styled(&item.safety_reason, Style::default().fg(TEXT_PRIMARY)),
+                Span::styled("Reason:   ", Style::default().fg(TEXT_SECONDARY)),
+                Span::styled(
+                    sanitize_for_display(&item.safety_reason),
+                    Style::default().fg(TEXT_PRIMARY),
+                ),
             ]),
             Line::from(""),
             Line::from(vec![
-                Span::styled("Path:     ", Style::default().fg(TEXT_MUTED)),
+                Span::styled("Path:     ", Style::default().fg(TEXT_SECONDARY)),
                 Span::styled(
-                    item.path.display().to_string(),
+                    sanitize_path_for_display(&item.path),
                     Style::default().fg(TEXT_PRIMARY),
                 ),
             ]),
             Line::from(vec![
-                Span::styled("Rule:     ", Style::default().fg(TEXT_MUTED)),
-                Span::styled(&item.rule_id, Style::default().fg(ACCENT_EMERALD_BRIGHT)),
+                Span::styled("Rule:     ", Style::default().fg(TEXT_SECONDARY)),
+                Span::styled(
+                    sanitize_for_display(&item.rule_id),
+                    Style::default().fg(ACCENT_COBALT),
+                ),
             ]),
             Line::from(vec![
-                Span::styled("Proof:    ", Style::default().fg(TEXT_MUTED)),
-                Span::styled(&item.anchor_proof, Style::default().fg(TEXT_PRIMARY)),
+                Span::styled("Proof:    ", Style::default().fg(TEXT_SECONDARY)),
+                Span::styled(
+                    sanitize_for_display(&item.anchor_proof),
+                    Style::default().fg(TEXT_PRIMARY),
+                ),
             ]),
             Line::from(""),
             Line::from(Span::styled(
                 "Disk Accounting (Hardlink-Deduped)",
                 Style::default()
-                    .fg(ACCENT_EMERALD_BRIGHT)
+                    .fg(TEXT_PRIMARY)
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(vec![
-                Span::styled("  Logical:     ", Style::default().fg(TEXT_MUTED)),
+                Span::styled("  Logical:     ", Style::default().fg(TEXT_SECONDARY)),
                 Span::styled(
                     format_bytes(item.logical_bytes),
                     Style::default().fg(TEXT_PRIMARY),
                 ),
             ]),
             Line::from(vec![
-                Span::styled("  Physical:    ", Style::default().fg(TEXT_MUTED)),
+                Span::styled("  Physical:    ", Style::default().fg(TEXT_SECONDARY)),
                 Span::styled(
                     format_bytes(item.physical_bytes),
                     Style::default().fg(TEXT_PRIMARY),
                 ),
             ]),
             Line::from(vec![
-                Span::styled("  Reclaimable: ", Style::default().fg(TEXT_MUTED)),
+                Span::styled("  Reclaimable: ", Style::default().fg(TEXT_SECONDARY)),
                 Span::styled(
                     format_bytes(item.reclaimable_bytes),
                     Style::default()
-                        .fg(ACCENT_EMERALD)
+                        .fg(TEXT_PRIMARY)
                         .add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::from(vec![
-                Span::styled("  Shared HL:   ", Style::default().fg(TEXT_MUTED)),
+                Span::styled("  Shared HL:   ", Style::default().fg(TEXT_SECONDARY)),
                 Span::styled(
                     format!(
                         "{} ({} files)",
@@ -961,15 +1040,15 @@ fn render_inspector(f: &mut Frame, state: &TuiState, area: Rect) {
                         item.hardlinked_files
                     ),
                     Style::default().fg(if item.shared_hardlink_bytes > 0 {
-                        ACCENT_AMBER
+                        SEMANTIC_WARN
                     } else {
-                        TEXT_MUTED
+                        TEXT_SECONDARY
                     }),
                 ),
             ]),
             Line::from(""),
             Line::from(vec![
-                Span::styled("Last active: ", Style::default().fg(TEXT_MUTED)),
+                Span::styled("Last active: ", Style::default().fg(TEXT_SECONDARY)),
                 Span::styled(
                     format!("{} day(s) ago", item.age_days),
                     Style::default().fg(TEXT_PRIMARY),
@@ -979,27 +1058,30 @@ fn render_inspector(f: &mut Frame, state: &TuiState, area: Rect) {
 
         if let Some(ref lock) = item.active_lock_detail {
             out.push(Line::from(vec![
-                Span::styled("Lock detail: ", Style::default().fg(ACCENT_CRIMSON)),
-                Span::styled(lock, Style::default().fg(ACCENT_CRIMSON)),
+                Span::styled("Lock detail: ", Style::default().fg(SEMANTIC_DANGER)),
+                Span::styled(
+                    sanitize_for_display(lock),
+                    Style::default().fg(SEMANTIC_DANGER),
+                ),
             ]));
         }
 
         out.push(Line::from(""));
         out.push(Line::from(Span::styled(
             "Rebuild Command:",
-            Style::default().fg(TEXT_MUTED),
+            Style::default().fg(TEXT_SECONDARY),
         )));
         out.push(Line::from(Span::styled(
-            format!("  $ {}", item.rebuild_command),
+            format!("  $ {}", sanitize_rebuild_command(&item.rebuild_command)),
             Style::default()
-                .fg(ACCENT_EMERALD_BRIGHT)
+                .fg(TEXT_PRIMARY)
                 .add_modifier(Modifier::BOLD),
         )));
         out
     } else {
         vec![Line::from(Span::styled(
             "Select an artifact row to inspect anchor proof, NTFS hardlink deduplication, lock status, and rebuild command.",
-            Style::default().fg(TEXT_MUTED),
+            Style::default().fg(TEXT_SECONDARY),
         ))]
     };
 
@@ -1014,21 +1096,24 @@ fn render_footer(f: &mut Frame, state: &TuiState, area: Rect) {
     let status_prefix = " ● ";
     let max_toast_chars = inner_width.saturating_sub(status_prefix.chars().count() + 1);
     let raw_status = if let Some(ref warn) = state.keep_list_warning {
-        format!("KEEP-LIST ERROR (cleanup blocked): {}", warn)
+        format!(
+            "KEEP-LIST ERROR (cleanup blocked): {}",
+            sanitize_for_display(warn)
+        )
     } else {
-        state.status_toast.clone()
+        sanitize_for_display(&state.status_toast)
     };
-    let toast_text = truncate_chars(&raw_status, max_toast_chars);
+    let toast_text = truncate_chars_safe(&raw_status, max_toast_chars);
     let (dot_color, text_color, border_color) = if state.keep_list_warning.is_some() {
-        (ACCENT_CRIMSON, ACCENT_CRIMSON, ACCENT_CRIMSON)
+        (SEMANTIC_DANGER, SEMANTIC_DANGER, SEMANTIC_DANGER)
     } else {
-        (ACCENT_EMERALD, TEXT_PRIMARY, BORDER_SUBTLE)
+        (ACCENT_COBALT, TEXT_PRIMARY, BORDER_HAIRLINE)
     };
 
     let key_style = Style::default()
-        .fg(ACCENT_EMERALD_BRIGHT)
+        .fg(TEXT_PRIMARY)
         .add_modifier(Modifier::BOLD);
-    let label_style = Style::default().fg(TEXT_MUTED);
+    let label_style = Style::default().fg(TEXT_SECONDARY);
 
     let hints: [(&str, &str); 11] = [
         ("j/k", ":Move"),
@@ -1064,25 +1149,9 @@ fn render_footer(f: &mut Frame, state: &TuiState, area: Rect) {
         Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(border_color))
-            .style(Style::default().bg(BG_CARD)),
+            .style(Style::default().bg(BG_SURFACE)),
     );
     f.render_widget(footer, area);
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
-    } else if max_chars == 1 {
-        "…".to_string()
-    } else {
-        let mut out: String = s.chars().take(max_chars - 1).collect();
-        out.push('…');
-        out
-    }
 }
 
 fn render_dryrun_modal(f: &mut Frame, plan: &CleanupPlan, area: Rect) {
@@ -1091,19 +1160,20 @@ fn render_dryrun_modal(f: &mut Frame, plan: &CleanupPlan, area: Rect) {
 
     let mut lines = vec![
         Line::from(vec![
-            Span::styled("Plan SHA-256: ", Style::default().fg(TEXT_MUTED)),
+            Span::styled("Plan SHA-256: ", Style::default().fg(TEXT_SECONDARY)),
             Span::styled(
-                &plan.plan_sha256,
+                sanitize_for_display(&plan.plan_sha256),
                 Style::default()
-                    .fg(ACCENT_EMERALD_BRIGHT)
+                    .fg(TEXT_PRIMARY)
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Entries:      ", Style::default().fg(TEXT_MUTED)),
+            Span::styled("Mode / Items: ", Style::default().fg(TEXT_SECONDARY)),
             Span::styled(
                 format!(
-                    "{}  |  Expected Reclaimable: {}",
+                    "{}  |  {} entries  |  Expected Reclaimable: {}",
+                    mode_label(plan.mode_hint),
                     plan.entries.len(),
                     format_bytes(plan.total_expected_reclaimable_bytes)
                 ),
@@ -1113,33 +1183,35 @@ fn render_dryrun_modal(f: &mut Frame, plan: &CleanupPlan, area: Rect) {
         Line::from(""),
     ];
 
+    let path_budget = popup.width.saturating_sub(26) as usize;
     for entry in plan.entries.iter().take(12) {
+        let canon = canonical_display_path(&entry.path);
         lines.push(Line::from(vec![
             Span::styled(
-                format!("  [{:<6}] ", format!("{:?}", entry.safety)),
-                Style::default().fg(ACCENT_EMERALD),
+                format!("  [{:<11}] ", format!("{:?}", entry.safety)),
+                Style::default().fg(SEMANTIC_SAFE),
             ),
             Span::styled(
                 format!("{:>10}  ", format_bytes(entry.expected_reclaimable_bytes)),
                 Style::default().fg(TEXT_PRIMARY),
             ),
             Span::styled(
-                entry.path.display().to_string(),
-                Style::default().fg(TEXT_MUTED),
+                shorten_path_safe(&canon, path_budget.max(24)),
+                Style::default().fg(TEXT_SECONDARY),
             ),
         ]));
     }
     if plan.entries.len() > 12 {
         lines.push(Line::from(Span::styled(
             format!("  … and {} more entries", plan.entries.len() - 12),
-            Style::default().fg(TEXT_MUTED),
+            Style::default().fg(TEXT_SECONDARY),
         )));
     }
 
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Read-only SHA-256 dry-run preview. Press Esc / Enter / d to close.",
-        Style::default().fg(ACCENT_AMBER),
+        "Read-only SHA-256 dry-run preview (canonical paths). Press Esc / Enter / d to close.",
+        Style::default().fg(ACCENT_COBALT),
     )));
 
     let modal = Paragraph::new(lines)
@@ -1148,76 +1220,104 @@ fn render_dryrun_modal(f: &mut Frame, plan: &CleanupPlan, area: Rect) {
                 .title(Span::styled(
                     " Cryptographic Dry-Run Plan Preview ",
                     Style::default()
-                        .fg(ACCENT_EMERALD_BRIGHT)
+                        .fg(TEXT_PRIMARY)
                         .add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(ACCENT_EMERALD))
-                .style(Style::default().bg(BG_CARD)),
+                .border_style(Style::default().fg(ACCENT_COBALT))
+                .style(Style::default().bg(BG_SURFACE)),
         )
         .wrap(Wrap { trim: false });
     f.render_widget(modal, popup);
 }
 
 fn render_confirm_modal(f: &mut Frame, plan: &CleanupPlan, mode: CleanupMode, area: Rect) {
-    let popup = centered_rect(68, 42, area);
+    let popup = centered_rect(72, 56, area);
     f.render_widget(Clear, popup);
 
     let mode_color = match mode {
-        CleanupMode::RecycleBin => ACCENT_EMERALD_BRIGHT,
-        CleanupMode::FastPurge => ACCENT_AMBER,
+        CleanupMode::RecycleBin => ACCENT_COBALT,
+        CleanupMode::FastPurge => SEMANTIC_WARN,
     };
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(vec![
-            Span::styled("Mode:         ", Style::default().fg(TEXT_MUTED)),
+            Span::styled("Mode:         ", Style::default().fg(TEXT_SECONDARY)),
             Span::styled(
                 mode_label(mode),
                 Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Entries:      ", Style::default().fg(TEXT_MUTED)),
+            Span::styled("Entries:      ", Style::default().fg(TEXT_SECONDARY)),
             Span::styled(
-                plan.entries.len().to_string(),
-                Style::default().fg(TEXT_PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("Reclaimable:  ", Style::default().fg(TEXT_MUTED)),
-            Span::styled(
-                format_bytes(plan.total_expected_reclaimable_bytes),
+                format!(
+                    "{}  |  Reclaimable: {}",
+                    plan.entries.len(),
+                    format_bytes(plan.total_expected_reclaimable_bytes)
+                ),
                 Style::default()
-                    .fg(ACCENT_EMERALD)
+                    .fg(TEXT_PRIMARY)
                     .add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(vec![
-            Span::styled("Plan SHA-256: ", Style::default().fg(TEXT_MUTED)),
+            Span::styled("Plan SHA-256: ", Style::default().fg(TEXT_SECONDARY)),
             Span::styled(
-                &plan.plan_sha256,
-                Style::default().fg(ACCENT_EMERALD_BRIGHT),
+                sanitize_for_display(&plan.plan_sha256),
+                Style::default().fg(TEXT_PRIMARY),
             ),
         ]),
         Line::from(""),
         Line::from(Span::styled(
-            "Press [y] to execute this verified plan, or [Esc] / [n] to cancel.",
+            "Verified Canonical Targets:",
             Style::default()
-                .fg(TEXT_PRIMARY)
+                .fg(TEXT_SECONDARY)
                 .add_modifier(Modifier::BOLD),
         )),
     ];
+
+    let path_budget = popup.width.saturating_sub(18) as usize;
+    for entry in plan.entries.iter().take(6) {
+        let canon = canonical_display_path(&entry.path);
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("  {:>10}  ", format_bytes(entry.expected_reclaimable_bytes)),
+                Style::default().fg(TEXT_PRIMARY),
+            ),
+            Span::styled(
+                shorten_path_safe(&canon, path_budget.max(24)),
+                Style::default().fg(TEXT_SECONDARY),
+            ),
+        ]));
+    }
+    if plan.entries.len() > 6 {
+        lines.push(Line::from(Span::styled(
+            format!("  … and {} more verified target(s)", plan.entries.len() - 6),
+            Style::default().fg(TEXT_MUTED),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Press [y] to execute this verified plan, or [Esc] / [n] to cancel.",
+        Style::default()
+            .fg(TEXT_PRIMARY)
+            .add_modifier(Modifier::BOLD),
+    )));
 
     let modal = Paragraph::new(lines)
         .block(
             Block::default()
                 .title(Span::styled(
                     " Confirm Cleanup Execution ",
-                    Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(TEXT_PRIMARY)
+                        .add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(mode_color))
-                .style(Style::default().bg(BG_CARD)),
+                .style(Style::default().bg(BG_SURFACE)),
         )
         .wrap(Wrap { trim: false });
     f.render_widget(modal, popup);
@@ -1283,7 +1383,12 @@ fn buffer_to_ansi(buf: &Buffer) -> String {
                 last_bg = bg;
                 last_bold = bold;
             }
-            out.push_str(cell.symbol());
+            let sym = sanitize_for_display(cell.symbol());
+            if sym.is_empty() {
+                out.push(' ');
+            } else {
+                out.push_str(&sym);
+            }
         }
         out.push_str("\x1b[0m\n");
         last_fg = Color::Reset;
@@ -1316,6 +1421,15 @@ mod tests {
             row.push_str(buf[(x, y)].symbol());
         }
         row
+    }
+
+    fn buffer_all_text(buf: &Buffer) -> String {
+        let mut all = String::new();
+        for y in buf.area.top()..buf.area.bottom() {
+            all.push_str(&buffer_row_text(buf, y));
+            all.push('\n');
+        }
+        all
     }
 
     fn create_rust_fixture(root: &Path, name: &str, payload_bytes: usize) -> PathBuf {
@@ -1432,8 +1546,12 @@ mod tests {
         assert_eq!(state.visible_indices().len(), 2);
         assert_eq!(state.list_state.selected(), Some(0));
 
-        // j / k navigation
+        // j / k + Home / End navigation
         handle_key_event(&mut state, key(KeyCode::Char('j')));
+        assert_eq!(state.list_state.selected(), Some(1));
+        handle_key_event(&mut state, key(KeyCode::Home));
+        assert_eq!(state.list_state.selected(), Some(0));
+        handle_key_event(&mut state, key(KeyCode::End));
         assert_eq!(state.list_state.selected(), Some(1));
         handle_key_event(&mut state, key(KeyCode::Char('k')));
         assert_eq!(state.list_state.selected(), Some(0));
@@ -1467,6 +1585,22 @@ mod tests {
         assert!(matches!(state.modal, ActiveModal::None));
         assert!(!state.should_quit);
 
+        // Enter opens ConfirmClean modal displaying verified canonical target paths
+        handle_key_event(&mut state, key(KeyCode::Enter));
+        assert!(matches!(state.modal, ActiveModal::ConfirmClean(_)));
+        terminal
+            .draw(|f| render_tui_frame(f, &mut state))
+            .expect("draw confirm modal");
+        let confirm_text = buffer_all_text(terminal.backend().buffer());
+        assert!(
+            confirm_text.contains("Verified Canonical Targets:"),
+            "confirm modal must show canonical target paths: {}",
+            confirm_text
+        );
+        assert!(confirm_text.contains("proj_unique_alpha_91"));
+        handle_key_event(&mut state, key(KeyCode::Char('n')));
+        assert!(matches!(state.modal, ActiveModal::None));
+
         // 'c' clears selection
         handle_key_event(&mut state, key(KeyCode::Char('c')));
         assert!(state.selected_ids.is_empty());
@@ -1487,9 +1621,11 @@ mod tests {
         handle_key_event(&mut state, key(KeyCode::BackTab));
         assert_eq!(state.active_tab, TuiTab::Projects);
 
-        // '/' enters live filter mode, filters to 1 project, Esc clears & exits filter
+        // '/' enters live filter mode, rejects BiDi control input, filters to 1 project, Esc clears
         handle_key_event(&mut state, key(KeyCode::Char('/')));
         assert!(state.search_active);
+        handle_key_event(&mut state, key(KeyCode::Char('\u{202E}')));
+        assert!(state.search_query.is_empty());
         for ch in "alpha_91".chars() {
             handle_key_event(&mut state, key(KeyCode::Char(ch)));
         }
@@ -1542,5 +1678,35 @@ mod tests {
             .find(|i| i.path == first_item.path)
             .expect("pinned item still listed");
         assert_eq!(refreshed.safety, SafetyClass::PinnedKeep);
+    }
+
+    #[test]
+    fn tui_sanitizes_bidi_trojan_source_and_escape_sequences_in_rendered_buffer() {
+        let (_tmp, mut state) = build_test_tui_state();
+        state.report.items[0].label = "spoof\u{202E}fdp.exe\x1b]52;c;evil\x07_target".to_string();
+        state.report.items[0].safety_reason = "Stale\x1b[2J\rFAKE_CLEAN\u{2066}".to_string();
+        state.report.items[0].rebuild_command = "cargo build\r\nrm -rf /\u{202E}".to_string();
+        state.status_toast = "Toast\u{202E}\x1b]0;HIJACK\x07_ok".to_string();
+
+        let mut terminal = Terminal::new(TestBackend::new(124, 36)).unwrap();
+        terminal
+            .draw(|f| render_tui_frame(f, &mut state))
+            .expect("draw adversarial TUI frame");
+
+        let rendered = buffer_all_text(terminal.backend().buffer());
+        for ch in rendered.chars() {
+            assert!(
+                !buildreap_core::is_bidi_control(ch),
+                "leaked BiDi control U+{:04X} into TUI buffer",
+                ch as u32
+            );
+            assert!(
+                ch == '\n' || !ch.is_control(),
+                "leaked control char U+{:04X} into TUI buffer",
+                ch as u32
+            );
+        }
+        assert!(rendered.contains("spooffdp.exe_target"));
+        assert!(!rendered.contains("]52;c;evil"));
     }
 }
