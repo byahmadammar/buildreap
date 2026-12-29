@@ -206,6 +206,7 @@ jobs:
           }
           $sbomFileName = "BuildReap-v$version-sbom.cdx.json"
           $sbomPath = Join-Path $distDir $sbomFileName
+          $innerSbomPath = Join-Path $portableDir 'SBOM.cdx.json'
           $sbomObj = [PSCustomObject]@{
             bomFormat   = 'CycloneDX'
             specVersion = '1.5'
@@ -220,8 +221,10 @@ jobs:
             }
             components  = $sbomComponents
           }
-          [System.IO.File]::WriteAllText($sbomPath, (($sbomObj | ConvertTo-Json -Depth 6) + "`n"), $utf8NoBom)
-          $sbomSha256 = (Get-FileHash -LiteralPath $sbomPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sbomJson = ($sbomObj | ConvertTo-Json -Depth 6) + "`n"
+          [System.IO.File]::WriteAllText($innerSbomPath, $sbomJson, $utf8NoBom)
+          [System.IO.File]::WriteAllText($sbomPath, $sbomJson, $utf8NoBom)
+          $sbomSha256 = (Get-FileHash -LiteralPath $innerSbomPath -Algorithm SHA256).Hash.ToLowerInvariant()
 
           # Write BUILD_MANIFEST.json inside portable folder.
           $manifestObj = [PSCustomObject]@{
@@ -234,7 +237,7 @@ jobs:
             executable            = 'buildreap.exe'
             executable_bytes      = $exeBytesLen
             executable_sha256     = $exeSha256
-            sbom                  = $sbomFileName
+            sbom                  = 'SBOM.cdx.json'
             sbom_sha256           = $sbomSha256
             release_build_seconds = $buildSeconds
             telemetry             = $false
@@ -285,6 +288,7 @@ jobs:
             foreach ($req in @(
               "$portableFolderName/buildreap.exe",
               "$portableFolderName/BUILD_MANIFEST.json",
+              "$portableFolderName/SBOM.cdx.json",
               "$portableFolderName/LICENSE",
               "$portableFolderName/README.md",
               "$portableFolderName/SECURITY.md",

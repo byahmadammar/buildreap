@@ -6,8 +6,9 @@ BuildReap is a destructive-capable disk reclamation tool engineered with defense
 
 | Version | Security Support |
 | --- | --- |
-| `1.1.x` (`main`) | Supported |
-| `1.0.x` | Unsupported — upgrade to `1.1.x` |
+| `1.2.x` (`main`) | Supported |
+| `1.1.x` | Unsupported — upgrade to `1.2.x` |
+| `1.0.x` | Unsupported — upgrade to `1.2.x` |
 
 ## Core Security Guarantees
 
