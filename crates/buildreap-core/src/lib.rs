@@ -3,12 +3,17 @@ mod disk_usage;
 pub mod model;
 pub mod redact;
 mod rules;
+pub mod sanitize;
 mod scanner;
 mod shield;
 
 pub use ai_bloat::verify_non_project_rule_target;
 pub use model::*;
 pub use rules::{is_known_project_target_dir, matches_verified_project_artifact};
+pub use sanitize::{
+    contains_bidi_or_control, is_bidi_control, sanitize_for_display, sanitize_path_for_display,
+    sanitize_rebuild_command, shorten_path_safe, truncate_chars_safe,
+};
 pub use shield::{
     check_git_dirty_status, compute_project_activity_epoch_secs, probe_candidate_locks,
     ActiveProcessSnapshot, GitRepoStatus,

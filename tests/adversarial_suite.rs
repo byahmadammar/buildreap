@@ -1,3 +1,5 @@
+#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+
 use buildreap_core::{scan, ArtifactCategory, SafetyClass, ScanOptions};
 use buildreap_engine::{
     add_keep_path, build_dry_run_plan, compute_plan_sha256_for_plan, execute_cleanup_plan,
@@ -180,7 +182,15 @@ fn set_mtime_secs_ago(path: &Path, secs_ago: u64) {
 }
 
 #[cfg(not(windows))]
-fn set_mtime_secs_ago(_path: &Path, _secs_ago: u64) {}
+fn set_mtime_secs_ago(path: &Path, secs_ago: u64) {
+    use std::time::{Duration, SystemTime};
+    let target_time = SystemTime::now()
+        .checked_sub(Duration::from_secs(secs_ago))
+        .expect("backdated SystemTime");
+    let f = fs::File::open(path).unwrap_or_else(|e| panic!("failed to open {:?}: {}", path, e));
+    f.set_modified(target_time)
+        .unwrap_or_else(|e| panic!("set_modified failed for {:?}: {}", path, e));
+}
 
 fn set_mtime_days_ago(path: &Path, days: u64) {
     set_mtime_secs_ago(path, days * 86_400);
@@ -2901,4 +2911,237 @@ fn locked_and_readonly_files_never_panic_scanner_or_executor() {
         receipt2.results
     );
     assert!(!target_ro.exists());
+}
+
+// ---------------------------------------------------------------------------
+// 26. Ollama manifest rebuild_command blocks shell metacharacters & BiDi spoofing
+// ---------------------------------------------------------------------------
+#[test]
+fn ollama_manifest_rebuild_command_blocks_shell_metacharacter_and_bidi_injection() {
+    let tmp = tempdir().unwrap();
+    let ollama_models = tmp.path().join("ollama").join("models");
+    let blobs = ollama_models.join("blobs");
+    fs::create_dir_all(&blobs).unwrap();
+    fs::write(blobs.join("sha256-1111"), vec![1u8; 512]).unwrap();
+
+    // Only hostile model/tag manifest names present on disk:
+    for (bad_model, bad_tag) in [
+        ("qwen; rm -rf /", "latest"),
+        ("llama&calc.exe", "7b"),
+        ("deepseek$(whoami)", "14b"),
+        ("model\u{202E}fdp.exe", "v1"),
+    ] {
+        let mdir = ollama_models
+            .join("manifests")
+            .join("registry.ollama.ai")
+            .join("library")
+            .join(bad_model);
+        fs::create_dir_all(&mdir).unwrap();
+        fs::write(
+            mdir.join(bad_tag),
+            r#"{"config":{"digest":"sha256:1111"},"layers":[]}"#,
+        )
+        .unwrap();
+    }
+
+    let opts = ScanOptions {
+        roots: vec![tmp.path().to_path_buf()],
+        min_age_secs: 0,
+        include_ai_caches: true,
+        include_global_caches: false,
+        include_recent_as_review: true,
+        pinned_keep_paths: Vec::new(),
+        max_depth: Some(10),
+    };
+    let report = scan(&opts);
+    let store = report
+        .items
+        .iter()
+        .find(|i| i.path == ollama_models)
+        .expect("ollama store matched");
+
+    assert_eq!(
+        store.rebuild_command, "ollama pull <model>",
+        "hostile manifest names must never be interpolated into rebuild_command: {}",
+        store.rebuild_command
+    );
+    assert!(
+        !buildreap_core::contains_bidi_or_control(&store.label),
+        "BiDi override must be stripped from Ollama store label: {}",
+        store.label
+    );
+
+    // Add one clean model alongside hostile ones -> rebuild_command selects only the safe ref.
+    let clean_dir = ollama_models
+        .join("manifests")
+        .join("registry.ollama.ai")
+        .join("library")
+        .join("qwen2.5-coder");
+    fs::create_dir_all(&clean_dir).unwrap();
+    fs::write(
+        clean_dir.join("7b"),
+        r#"{"config":{"digest":"sha256:1111"},"layers":[]}"#,
+    )
+    .unwrap();
+
+    let report2 = scan(&opts);
+    let store2 = report2
+        .items
+        .iter()
+        .find(|i| i.path == ollama_models)
+        .expect("ollama store matched");
+    assert_eq!(store2.rebuild_command, "ollama pull qwen2.5-coder:7b");
+}
+
+// ---------------------------------------------------------------------------
+// 27. CLI, HTML report (CSP), CSV, and Markdown receipt neutralize BiDi, OSC 52, & XSS
+// ---------------------------------------------------------------------------
+#[test]
+fn cli_html_csv_and_markdown_receipt_neutralize_bidi_osc52_and_xss_end_to_end() {
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&data).unwrap();
+
+    // Directory name embedding BiDi RLO (\u{202E}), HTML tags, CSV formula lead, and Markdown pipes/backticks.
+    let hostile_name = "=proj_\u{202E}fdp.exe_<script>_`pipe|test`";
+    let (proj, target) = create_stale_rust_project(&ws, hostile_name, 45);
+    assert!(proj.is_dir() && target.is_dir());
+
+    let exe = env!("CARGO_BIN_EXE_buildreap");
+    let html_path = tmp.path().join("audit_report.html");
+
+    // 1. CLI table + HTML report
+    let table_out = Command::new(exe)
+        .env("BUILDREAP_DATA_DIR", &data)
+        .args([
+            "scan",
+            &ws.to_string_lossy(),
+            "--older-than",
+            "0s",
+            "--no-ai-caches",
+            "--no-global-caches",
+            "--html",
+            &html_path.to_string_lossy(),
+            "--redact-paths",
+        ])
+        .output()
+        .expect("run buildreap scan --html");
+    assert!(
+        table_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&table_out.stderr)
+    );
+    let stdout_str = String::from_utf8_lossy(&table_out.stdout);
+    assert!(!buildreap_core::contains_bidi_or_control(
+        &stdout_str.replace('\n', " ")
+    ));
+
+    let html = fs::read_to_string(&html_path).expect("read html report");
+    assert!(html.contains(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;\">"
+    ));
+    assert!(!html.contains("<script>"));
+    assert!(!html.contains('\u{202E}'));
+    assert!(html.contains("&lt;script&gt;"));
+
+    // 2. CLI CSV output
+    let csv_out = Command::new(exe)
+        .env("BUILDREAP_DATA_DIR", &data)
+        .args([
+            "scan",
+            &ws.to_string_lossy(),
+            "--older-than",
+            "0s",
+            "--no-ai-caches",
+            "--no-global-caches",
+            "--csv",
+        ])
+        .output()
+        .expect("run buildreap scan --csv");
+    assert!(csv_out.status.success());
+    let csv_str = String::from_utf8_lossy(&csv_out.stdout);
+    assert!(!csv_str.contains('\u{202E}'));
+    assert!(
+        csv_str.contains("'=proj_fdp.exe_"),
+        "CSV must neutralize '=' formula prefix and strip BiDi RLO: {}",
+        csv_str
+    );
+
+    // 3. Execute FastPurge and verify Markdown receipt escapes pipes/backticks & strips BiDi
+    let report = scan(&controlled_scan_opts(&ws, 0));
+    let item = report
+        .items
+        .iter()
+        .find(|i| i.path == target)
+        .expect("hostile target scanned");
+    let plan =
+        build_dry_run_plan(std::slice::from_ref(item), CleanupMode::FastPurge, false).unwrap();
+    let receipt = execute_cleanup_plan::<fn(usize, usize, &Path)>(
+        &plan,
+        CleanupMode::FastPurge,
+        true,
+        Some(&data),
+        None,
+    )
+    .expect("execute fast purge");
+    assert_eq!(receipt.succeeded_count, 1);
+    let md_path = receipt
+        .markdown_receipt_path
+        .as_ref()
+        .expect("markdown receipt path");
+    let md = fs::read_to_string(md_path).expect("read markdown receipt");
+    assert!(!md.contains('\u{202E}'));
+    assert!(
+        md.contains("\\|test"),
+        "Markdown receipt must escape pipe characters in path cells: {}",
+        md
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 28. Unicode ZWJ, Arabic, deep >200-char path, & TUI ANSI snapshot torture
+// ---------------------------------------------------------------------------
+#[test]
+fn unicode_zwj_arabic_long_path_and_control_char_torture_never_panics() {
+    let tmp = tempdir().unwrap();
+    let deep_parent = tmp
+        .path()
+        .join("مشروع_عربي_👨‍👩‍👧‍👦_🚀")
+        .join("segment_alpha_0123456789_0123456789_0123456789")
+        .join("segment_beta_0123456789_0123456789_0123456789")
+        .join("segment_gamma_0123456789_0123456789_0123456789");
+    fs::create_dir_all(&deep_parent).unwrap();
+
+    let (_proj, target) = create_stale_rust_project(&deep_parent, "نموذج_\u{202E}آمن_🚀", 30);
+    assert!(target.to_string_lossy().len() > 200);
+
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let ansi_snap = tmp.path().join("tui_torture.ansi");
+
+    let exe = env!("CARGO_BIN_EXE_buildreap");
+    let out = Command::new(exe)
+        .env("BUILDREAP_DATA_DIR", &data)
+        .args([
+            "tui",
+            &tmp.path().to_string_lossy(),
+            "--older-than",
+            "0s",
+            "--no-ai-caches",
+            "--no-global-caches",
+            "--render-ansi-snapshot",
+            &ansi_snap.to_string_lossy(),
+        ])
+        .output()
+        .expect("run buildreap tui --render-ansi-snapshot");
+    assert!(
+        out.status.success(),
+        "tui snapshot failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ansi = fs::read_to_string(&ansi_snap).expect("read ansi snapshot");
+    assert!(!ansi.contains('\u{202E}'));
+    assert!(ansi.contains("BUILDREAP"));
 }

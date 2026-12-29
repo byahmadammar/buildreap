@@ -14,7 +14,7 @@ pub use keep_list::{
     ResolvedKeepList,
 };
 pub use plan::{
-    build_dry_run_plan, compute_plan_sha256, compute_plan_sha256_for_mode,
+    build_dry_run_plan, canonical_display_path, compute_plan_sha256, compute_plan_sha256_for_mode,
     compute_plan_sha256_for_plan, execute_cleanup_plan, load_and_verify_plan_file,
     save_plan_to_file, verify_plan_integrity, DEFAULT_PLAN_TTL_SECS,
 };

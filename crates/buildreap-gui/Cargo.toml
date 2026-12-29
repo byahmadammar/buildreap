@@ -10,8 +10,10 @@ description = "Native GPU desktop GUI for BuildReap built on eframe/egui with En
 [dependencies]
 buildreap-core.workspace = true
 buildreap-engine.workspace = true
-eframe.workspace = true
 egui.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+eframe.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]

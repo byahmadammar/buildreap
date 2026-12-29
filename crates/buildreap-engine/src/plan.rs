@@ -655,18 +655,38 @@ pub fn verify_plan_integrity(
     Ok(())
 }
 
+/// Resolves `path` to its canonical target path on disk when accessible (without
+/// following a reparse-point leaf), strips verbatim Windows `\\?\` prefixes, and
+/// sanitizes all BiDi Trojan-Source and terminal/UI control characters for safe
+/// display in dry-run previews and confirmation dialogs.
+pub fn canonical_display_path(path: &Path) -> String {
+    let resolved =
+        crate::toctou_win32::resolve_final_target_path(path).unwrap_or_else(|_| path.to_path_buf());
+    buildreap_core::sanitize_path_for_display(&resolved)
+}
+
+fn sanitize_markdown_cell(text: &str) -> String {
+    buildreap_core::sanitize_for_display(text)
+        .replace('\\', "\\\\")
+        .replace('|', "\\|")
+        .replace('`', "'")
+}
+
 fn format_markdown_receipt(receipt: &CleanupReceipt) -> String {
     let mut md = String::new();
     md.push_str(&format!(
         "# BuildReap Cleanup Receipt `{}`\n\n",
-        receipt.receipt_id
+        sanitize_markdown_cell(&receipt.receipt_id)
     ));
     md.push_str(&format!(
         "- **Executed (UTC):** {}\n",
-        receipt.executed_at_utc
+        buildreap_core::sanitize_for_display(&receipt.executed_at_utc)
     ));
     md.push_str(&format!("- **Mode:** {:?}\n", receipt.mode));
-    md.push_str(&format!("- **Plan SHA-256:** `{}`\n", receipt.plan_sha256));
+    md.push_str(&format!(
+        "- **Plan SHA-256:** `{}`\n",
+        sanitize_markdown_cell(&receipt.plan_sha256)
+    ));
     md.push_str(&format!(
         "- **Succeeded / Failed:** {} / {}\n",
         receipt.succeeded_count, receipt.failed_count
@@ -686,12 +706,11 @@ fn format_markdown_receipt(receipt: &CleanupReceipt) -> String {
         md.push_str("| Volume | Free Before | Free After | Delta |\n");
         md.push_str("| --- | ---: | ---: | ---: |\n");
         for d in &receipt.drive_deltas {
+            let root_disp =
+                sanitize_markdown_cell(&buildreap_core::sanitize_path_for_display(&d.root));
             md.push_str(&format!(
                 "| `{}` | {} | {} | {} |\n",
-                d.root.display(),
-                d.free_before,
-                d.free_after,
-                d.delta
+                root_disp, d.free_before, d.free_after, d.delta
             ));
         }
         md.push('\n');
@@ -708,14 +727,11 @@ fn format_markdown_receipt(receipt: &CleanupReceipt) -> String {
         } else {
             "FAILED"
         };
-        let msg = r.message.replace('|', "\\|").replace('\n', " ");
+        let path_cell = sanitize_markdown_cell(&buildreap_core::sanitize_path_for_display(&r.path));
+        let msg = sanitize_markdown_cell(&r.message);
         md.push_str(&format!(
             "| {} | `{}` | {} | {} | {} |\n",
-            status,
-            r.path.display(),
-            r.files_removed,
-            r.bytes_reclaimed_estimate,
-            msg
+            status, path_cell, r.files_removed, r.bytes_reclaimed_estimate, msg
         ));
     }
     md
