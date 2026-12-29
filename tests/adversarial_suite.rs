@@ -132,7 +132,21 @@ fn snapshot_dir_hashes(root: &Path) -> BTreeMap<String, String> {
 #[cfg(windows)]
 fn to_wide_null(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let raw = path.as_os_str();
+    let mut wide: Vec<u16> = if let Some(s) = raw.to_str() {
+        if s.len() >= 240 && !s.starts_with(r"\\?\") {
+            let norm = s.replace('/', "\\");
+            if let Some(rest) = norm.strip_prefix(r"\\") {
+                format!(r"\\?\UNC\{}", rest).encode_utf16().collect()
+            } else {
+                format!(r"\\?\{}", norm).encode_utf16().collect()
+            }
+        } else {
+            raw.encode_wide().collect()
+        }
+    } else {
+        raw.encode_wide().collect()
+    };
     wide.push(0);
     wide
 }
@@ -3004,7 +3018,12 @@ fn cli_html_csv_and_markdown_receipt_neutralize_bidi_osc52_and_xss_end_to_end() 
     fs::create_dir_all(&ws).unwrap();
     fs::create_dir_all(&data).unwrap();
 
-    // Directory name embedding BiDi RLO (\u{202E}), HTML tags, CSV formula lead, and Markdown pipes/backticks.
+    // Directory name embedding BiDi RLO (\u{202E}), CSV formula lead, HTML/Markdown specials.
+    // NTFS forbids `<`, `>`, and `|` in real directory names, so test `&`/`'`/backtick on Windows
+    // (unit tests in html_report.rs & sanitize.rs verify `<script>` and `|` on all platforms).
+    #[cfg(windows)]
+    let hostile_name = "=proj_\u{202E}fdp.exe_a&b_'q'_`tick`";
+    #[cfg(not(windows))]
     let hostile_name = "=proj_\u{202E}fdp.exe_<script>_`pipe|test`";
     let (proj, target) = create_stale_rust_project(&ws, hostile_name, 45);
     assert!(proj.is_dir() && target.is_dir());
@@ -3044,6 +3063,12 @@ fn cli_html_csv_and_markdown_receipt_neutralize_bidi_osc52_and_xss_end_to_end() 
     ));
     assert!(!html.contains("<script>"));
     assert!(!html.contains('\u{202E}'));
+    #[cfg(windows)]
+    assert!(
+        html.contains("a&amp;b_&#x27;q&#x27;_") || html.contains("a&amp;b_&#39;q&#39;_"),
+        "HTML must escape & and ' in directory names"
+    );
+    #[cfg(not(windows))]
     assert!(html.contains("&lt;script&gt;"));
 
     // 2. CLI CSV output
@@ -3093,6 +3118,13 @@ fn cli_html_csv_and_markdown_receipt_neutralize_bidi_osc52_and_xss_end_to_end() 
         .expect("markdown receipt path");
     let md = fs::read_to_string(md_path).expect("read markdown receipt");
     assert!(!md.contains('\u{202E}'));
+    #[cfg(windows)]
+    assert!(
+        md.contains("\\`tick\\`") || !md.contains("`tick`"),
+        "Markdown receipt must escape backticks in path cells: {}",
+        md
+    );
+    #[cfg(not(windows))]
     assert!(
         md.contains("\\|test"),
         "Markdown receipt must escape pipe characters in path cells: {}",
